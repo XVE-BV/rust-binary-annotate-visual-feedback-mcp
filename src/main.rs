@@ -242,6 +242,12 @@ impl Annotate {
             None => root.join(".annotate"),
         };
         std::fs::create_dir_all(&store)?;
+        // Annotations, claims, heartbeats and the snapshot index are this
+        // tool's own state: keep them out of git status and out of snapshots.
+        let ignore = store.join(".gitignore");
+        if !ignore.exists() {
+            std::fs::write(&ignore, "*\n")?;
+        }
         // ANNOTATE_PROFILE: a separate browser profile, e.g. per client, or a
         // throwaway one for tests.
         let profile = match std::env::var_os("ANNOTATE_PROFILE") {
@@ -311,7 +317,8 @@ impl Annotate {
     /// Git tree of the project as it is now (see snapshot.rs).
     async fn snapshot(&self) -> Option<String> {
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || snapshot::tree(&root))
+        let index = store::index_path(&self.store);
+        tokio::task::spawn_blocking(move || snapshot::tree(&root, &index))
             .await
             .ok()
             .flatten()
@@ -1561,7 +1568,7 @@ async fn main() -> anyhow::Result<()> {
     let handle = annotate.clone();
     let store_dir = annotate.store.clone();
     // Tells other sessions this one is alive, so its claims stay its own.
-    store::prune_heartbeats(&store_dir);
+    store::prune_leftovers(&store_dir);
     let beat_dir = store_dir.clone();
     tokio::spawn(async move {
         loop {

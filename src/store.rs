@@ -11,10 +11,14 @@
 //!   stopped touching it is stale and can be taken over.
 
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde::{Deserialize, Serialize};
@@ -23,12 +27,19 @@ use crate::model::Annotation;
 
 /// How often a server touches its heartbeat file.
 /// Short, because a reconnect (/mcp) kills the old server without a clean exit:
-/// its pins wait this long before the new session can take them over.
+/// its pins wait about STALE_AFTER before the new session can take them over.
 pub const BEAT_EVERY: Duration = Duration::from_secs(5);
-/// A server that hasn't touched its heartbeat for this long is gone.
+/// A heartbeat that hasn't changed for this long (see `alive`) is a stopped server.
 const STALE_AFTER: Duration = Duration::from_secs(20);
+/// The same in this server's own beats, so time the machine spent asleep never counts.
+const STALE_BEATS: u64 = 4;
 /// A lock older than this was left by a crashed process; a change takes milliseconds.
 const LOCK_EXPIRES: Duration = Duration::from_secs(10);
+/// Leftovers of killed servers (heartbeat, snapshot index) older than this are removed.
+const LEFTOVER_AFTER: Duration = Duration::from_secs(3600);
+
+/// This process's beats so far.
+static BEATS: AtomicU64 = AtomicU64::new(0);
 
 /// Who has an annotation: the agent's name and its server process.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -248,29 +259,74 @@ pub fn owner(dir: &Path, id: &str, process: u32) -> Owner {
 pub fn beat(dir: &Path) -> io::Result<()> {
     let path = beat_path(dir, std::process::id());
     fs::create_dir_all(path.parent().unwrap_or(dir))?;
-    fs::write(path, now_millis().to_string())
+    fs::write(path, now_millis().to_string())?;
+    BEATS.fetch_add(1, Ordering::Relaxed);
+    Ok(())
 }
 
 /// On a clean exit: this server's claims become stale right away.
 pub fn stop_beating(dir: &Path) {
     let _ = fs::remove_file(beat_path(dir, std::process::id()));
+    let _ = fs::remove_file(index_path(dir));
 }
 
-/// Removes heartbeats of servers that were killed (a reconnect leaves one behind).
-pub fn prune_heartbeats(dir: &Path) {
-    for entry in fs::read_dir(dir.join("agents"))
+/// This server's private git index for snapshots (see snapshot.rs).
+pub fn index_path(dir: &Path) -> PathBuf {
+    dir.join(format!("index-{}", std::process::id()))
+}
+
+/// Removes what killed servers left behind (a reconnect leaves a heartbeat and
+/// an index). Only old files: a clock that is off must not remove a live one.
+pub fn prune_leftovers(dir: &Path) {
+    let old = |path: &Path| age(path).is_some_and(|age| age > LEFTOVER_AFTER);
+    let beats = fs::read_dir(dir.join("agents"))
+        .into_iter()
+        .flatten()
+        .flatten();
+    let indexes = fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
-    {
-        if age(&entry.path()).is_some_and(|age| age > STALE_AFTER) {
+        .filter(|e| e.file_name().to_string_lossy().starts_with("index-"));
+    for entry in beats.chain(indexes) {
+        if old(&entry.path()) {
             let _ = fs::remove_file(entry.path());
         }
     }
 }
 
+/// Whether the server `process` is alive. Judged by watching its heartbeat
+/// change, not by the file's age on the wall clock: after the machine sleeps
+/// or the clock jumps every heartbeat looks old, yet a live server touches its
+/// file again within BEAT_EVERY. Stopped means no file (a clean exit), or a
+/// file that stayed the same while this server beat STALE_BEATS times (time
+/// asleep never counts). A process that doesn't beat (`annotate wait`) uses
+/// its own monotonic clock instead.
 pub fn alive(dir: &Path, process: u32) -> bool {
-    age(&beat_path(dir, process)).is_some_and(|age| age < STALE_AFTER)
+    /// Per heartbeat file: its mtime when first seen unchanged, our beat count
+    /// then, and our monotonic time then.
+    type Seen = HashMap<PathBuf, (SystemTime, u64, Instant)>;
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    let path = beat_path(dir, process);
+    let Some(mtime) = fs::metadata(&path).ok().and_then(|m| m.modified().ok()) else {
+        return false;
+    };
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let seen = seen.get_or_insert_with(HashMap::new);
+    let beats = BEATS.load(Ordering::Relaxed);
+    match seen.get(&path) {
+        Some(&(last, beats_then, since)) if last == mtime => {
+            if beats > 0 {
+                beats - beats_then < STALE_BEATS
+            } else {
+                since.elapsed() < STALE_AFTER
+            }
+        }
+        _ => {
+            seen.insert(path, (mtime, beats, Instant::now()));
+            true
+        }
+    }
 }
 
 /// Changes whenever an annotation or a claim changes, in any process.
@@ -361,6 +417,42 @@ mod tests {
         // Seen from another process, the claim belongs to a running session.
         assert_eq!(owner(&dir, "a-1", 1), Owner::Other(me));
         assert!(!try_claim(&dir, "a-1", &claim("late", 1)).unwrap());
+        stop_beating(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_heartbeat_is_alive_until_it_stops_changing_while_we_beat() {
+        let dir = temp_store("beats");
+        let other = dir.join("agents").join("424242");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, "1").unwrap();
+        // Looks a day old (sleep, a clock jump, a share whose clock runs behind):
+        // first sight still counts as alive.
+        let day_ago = SystemTime::now() - Duration::from_secs(86_400);
+        fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(day_ago)
+            .unwrap();
+        assert!(alive(&dir, 424_242), "first sight");
+        // It keeps changing: alive however many times we beat.
+        for n in 0..STALE_BEATS + 1 {
+            beat(&dir).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&other)
+                .unwrap()
+                .set_modified(day_ago + Duration::from_secs(n + 1))
+                .unwrap();
+            assert!(alive(&dir, 424_242), "changed after beat {n}");
+        }
+        // It stops changing: stopped after STALE_BEATS of our beats.
+        for _ in 0..STALE_BEATS {
+            beat(&dir).unwrap();
+        }
+        assert!(!alive(&dir, 424_242), "unchanged while we beat");
         stop_beating(&dir);
         let _ = fs::remove_dir_all(&dir);
     }
