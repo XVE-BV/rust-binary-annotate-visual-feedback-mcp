@@ -330,17 +330,31 @@ impl Annotate {
     /// Full annotation as text, plus its image. A user reply or Undo is called
     /// out first, and annotations that may overlap or contradict it are listed.
     fn content(&self, a: &Annotation) -> Result<Vec<ContentBlock>, ErrorData> {
+        self.content_as(a, a)
+    }
+
+    /// `seen` is the annotation as it was before a pickup, which decides the
+    /// leading note (a reply or Undo is only one while the status is "open");
+    /// `a` is what is stored now and is what the JSON shows.
+    fn content_as(
+        &self,
+        seen: &Annotation,
+        a: &Annotation,
+    ) -> Result<Vec<ContentBlock>, ErrorData> {
         let all = self.all();
         let mut content = Vec::new();
-        if a.undo_requested() {
+        if seen.undo_requested() {
             let alongside: Vec<&str> = all
                 .iter()
                 .filter(|o| a.worked_alongside(o))
                 .map(|o| o.id.as_str())
                 .collect();
             let how = match (&a.baseline, &a.after) {
+                // Equal trees: the change was outside what git sees from here (a
+                // nested repository, a submodule, an ignored path, the database).
+                (Some(before), Some(after)) if before == after => " The project's git trees before and after your change are the same, so the change was outside what git tracks here (a nested repository, an ignored path, the database). Revert it from your note in messages. Then call resolve_annotation again.".to_string(),
                 (Some(before), Some(after)) if !alongside.is_empty() => format!(
-                    " Other agents were changing the project at the same time ({}), so `git diff {before} {after}` may contain their work too: don't reverse it as a whole. Go through it per file and revert only your own lines by hand. Undo any database changes you made too. Then call resolve_annotation again.",
+                    " Other pins were being worked on in the same time window ({}), so `git diff {before} {after}` may contain that work too: don't reverse it as a whole. Go through it per file and revert only this pin's lines by hand. Undo any database changes you made too. Then call resolve_annotation again.",
                     alongside.join(", ")
                 ),
                 (Some(before), Some(after)) => format!(
@@ -352,8 +366,8 @@ impl Annotate {
                 "Undo requested on {}: the user wants your change reverted.{how}",
                 a.id
             )));
-        } else if a.is_follow_up() {
-            let reply = a
+        } else if seen.is_follow_up() {
+            let reply = seen
                 .messages
                 .last()
                 .map(|m| m.text.as_str())
@@ -455,6 +469,7 @@ impl Annotate {
                     "selector": a.selector, "x": a.rect.x + a.scroll_x, "y": a.rect.y + a.scroll_y,
                     "width": a.rect.width, "height": a.rect.height, "messages": a.messages,
                     "where": where_from(&a.source), "agent": a.agent, "links": links,
+                    "image": a.image.is_some(),
                 })
             })
             .collect();
@@ -497,7 +512,6 @@ impl Annotate {
             _ => return Ok(None),
         };
         let a = self.load(id)?;
-        let mut content = self.content(&a)?;
         // The project before this change, for an undo. Kept from the first
         // pickup: follow-ups and undos compare against the original.
         let baseline = match a.baseline {
@@ -530,9 +544,10 @@ impl Annotate {
                 true
             })
             .await?;
-        if moved.is_none() {
+        let Some(taken) = moved else {
             return Ok(None);
-        }
+        };
+        let mut content = self.content_as(&a, &taken)?;
         if let Some(old) = took_over {
             content.insert(0, ContentBlock::text(format!(
                 "Taken over from {old}, whose session stopped. Check the thread and the project for work it may have left half done."
@@ -790,29 +805,19 @@ impl Annotate {
         Ok(())
     }
 
+    /// A new annotation from the overlay. It is saved even when the screenshot
+    /// fails, and the overlay always gets its ack, so a typed prompt is never lost.
     async fn capture(&self, page: &Page, raw: &str) -> anyhow::Result<()> {
         let p: Payload = serde_json::from_str(raw)?;
         let id = format!("a-{}", now_millis());
-        // Clip is in document coordinates: viewport rect plus scroll offset.
-        let clip = Viewport {
-            x: (p.rect.x + p.scroll_x).max(0.0),
-            y: (p.rect.y + p.scroll_y).max(0.0),
-            width: p.rect.width.max(1.0),
-            height: p.rect.height.max(1.0),
-            scale: 1.0,
+        let image = match self.capture_image(page, &p, &id).await {
+            Ok(name) => Some(name),
+            Err(e) => {
+                eprintln!("annotate: no screenshot for {id}: {e}");
+                None
+            }
         };
-        let bytes = page
-            .screenshot(
-                ScreenshotParams::builder()
-                    .format(CaptureScreenshotFormat::Webp)
-                    .quality(80)
-                    .clip(clip)
-                    .build(),
-            )
-            .await?;
-        let image = format!("{id}.webp");
-        tokio::fs::write(self.store.join(&image), &bytes).await?;
-
+        let client_ref = p.client_ref.clone();
         let a = Annotation {
             id: id.clone(),
             created: now_millis(),
@@ -832,7 +837,7 @@ impl Annotate {
             text: p.text,
             source: p.source,
             styles: p.styles,
-            image: Some(image),
+            image,
             resolution: None,
             messages: Vec::new(),
             baseline: None,
@@ -843,14 +848,46 @@ impl Annotate {
             files: Vec::new(),
             links: Vec::new(),
         };
-        self.save(&a).map_err(|e| anyhow::anyhow!(e.message))?;
+        let saved = self.save(&a);
+        if let Err(e) = &saved {
+            Self::toast(page, &format!("Not saved: {}", e.message)).await;
+        }
         self.push_state(page).await;
         // The overlay hid itself for the screenshot; this tells it to come back.
-        Self::signal(page, "ack", Some(&p.client_ref))
+        Self::signal(page, "ack", Some(&client_ref))
             .await
             .map_err(|e| anyhow::anyhow!(e.message))?;
+        saved.map_err(|e| anyhow::anyhow!(e.message))?;
         self.arrived.notify_waiters();
         Ok(())
+    }
+
+    /// The selected area as WebP, scaled down when it would pass WebP's
+    /// 16383 px limit (a tall wrapper at a high pixel ratio).
+    async fn capture_image(&self, page: &Page, p: &Payload, id: &str) -> anyhow::Result<String> {
+        const MAX_PX: f64 = 16_000.0;
+        let (width, height) = (p.rect.width.max(1.0), p.rect.height.max(1.0));
+        let largest = width.max(height) * p.device_pixel_ratio.max(1.0);
+        // Clip is in document coordinates: viewport rect plus scroll offset.
+        let clip = Viewport {
+            x: (p.rect.x + p.scroll_x).max(0.0),
+            y: (p.rect.y + p.scroll_y).max(0.0),
+            width,
+            height,
+            scale: (MAX_PX / largest).min(1.0),
+        };
+        let bytes = page
+            .screenshot(
+                ScreenshotParams::builder()
+                    .format(CaptureScreenshotFormat::Webp)
+                    .quality(80)
+                    .clip(clip)
+                    .build(),
+            )
+            .await?;
+        let image = format!("{id}.webp");
+        tokio::fs::write(self.store.join(&image), &bytes).await?;
+        Ok(image)
     }
 }
 
@@ -940,22 +977,15 @@ impl Annotate {
     }
 
     #[tool(
-        description = "Returns one annotation in full - prompt, conversation, page URL, rectangle, viewport, CSS selector, HTML and text of the selected element, source hints, computed styles, related annotations - plus a WebP image of the selected area as the user saw it. Claims an open one for your session; one another running agent has is returned read-only."
+        description = "Reads one annotation in full - prompt, conversation, page URL, rectangle, viewport, CSS selector, HTML and text of the selected element, source hints, computed styles, related annotations - plus a WebP image of the selected area as the user saw it. Read-only: it claims nothing and changes no status; wait_for_annotation hands pins out."
     )]
     async fn get_annotation(
         &self,
         Parameters(args): Parameters<IdArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let a = self.load(&args.id)?;
-        let owner = store::owner(&self.store, &a.id, self.process);
-        let abandoned = a.status == "doing" && matches!(owner, Owner::Stale(_));
-        if (a.status == "open" || abandoned)
-            && let Some(found) = self.take(&a.id, None).await?
-        {
-            return Ok(found);
-        }
         let mut content = self.content(&a)?;
-        if let Owner::Other(c) = owner {
+        if let Owner::Other(c) = store::owner(&self.store, &a.id, self.process) {
             content.insert(0, ContentBlock::text(format!(
                 "{} is {}'s, in another session that is still running: read it, but leave the change to that agent.",
                 a.id, c.agent
@@ -994,7 +1024,7 @@ impl Annotate {
     }
 
     #[tool(
-        description = "Marks an annotation as done after the change is made; its pin turns green and the note appears in its thread. The user then accepts it (approved) or presses Undo, which comes back through wait_for_annotation with how to revert. Reports other annotations whose changes touched the same files."
+        description = "Marks an annotation as done after the change is made; its pin turns green and the note appears in its thread. The user then accepts it (approved) or presses Undo, which comes back through wait_for_annotation with how to revert. Refused while a reply from the user is waiting on that pin. Reports other annotations whose changes touched the same files."
     )]
     async fn resolve_annotation(
         &self,
@@ -1014,8 +1044,13 @@ impl Annotate {
             _ => Vec::new(),
         };
         let agent = self.agent.clone();
-        let a = self
-            .update(&args.id, move |a| {
+        let done = self
+            .update_if(&args.id, move |a| {
+                // A reply that came in while the agent worked must not be
+                // buried under "done": the agent sees it first.
+                if a.is_follow_up() {
+                    return false;
+                }
                 a.status = "done".into();
                 a.after = after;
                 a.files = files;
@@ -1026,8 +1061,24 @@ impl Annotate {
                         .push(Message::new("claude", note.clone(), now_millis()));
                 }
                 a.resolution = args.note;
+                true
             })
             .await?;
+        let Some(a) = done else {
+            let a = self.load(&args.id)?;
+            let reply = a
+                .messages
+                .last()
+                .map(|m| m.text.as_str())
+                .unwrap_or_default();
+            return Err(ErrorData::invalid_request(
+                format!(
+                    "{} is not marked done: the user replied while you worked: \"{reply}\". Call wait_for_annotation to pick it up as a follow-up, handle it, then resolve.",
+                    a.id
+                ),
+                None,
+            ));
+        };
         self.push_current().await;
         let related = related_lines(&a, &self.all());
         Ok(text(if related.is_empty() {

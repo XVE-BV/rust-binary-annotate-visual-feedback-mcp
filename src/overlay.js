@@ -482,6 +482,7 @@
 				img.src = images.get(p.id);
 				shot.replaceChildren(img);
 			}
+			else if (p.image === false) shot.textContent = 'No screenshot: the area was too large to capture, or the capture failed.';
 			else { shot.textContent = 'Loading screenshot…'; send({ type: 'image', id: p.id }); }
 			const msgs = p.messages || [];
 			$('.msgs').innerHTML = msgs.length
