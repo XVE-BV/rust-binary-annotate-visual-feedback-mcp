@@ -80,6 +80,42 @@ pub struct Annotation {
     pub baseline: Option<String>,
     #[serde(default)]
     pub after: Option<String>,
+    /// The agent that has (or had) it; the live claim is in `<id>.claim`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// When the agent first picked it up and last marked it done (ms): with
+    /// several agents, the windows show whose work a diff may contain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_at: Option<u64>,
+    /// Files the change touched (git diff --name-only baseline after).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// Annotations an agent marked as conflicting, duplicate, depending, related.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Link {
+    pub id: String,
+    /// "conflicts", "duplicates", "depends_on", "blocks" or "related"
+    pub relation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Relations an agent can set, and what the other side then gets.
+pub fn inverse(relation: &str) -> Option<&'static str> {
+    match relation {
+        "conflicts" => Some("conflicts"),
+        "duplicates" => Some("duplicates"),
+        "related" => Some("related"),
+        "depends_on" => Some("blocks"),
+        "blocks" => Some("depends_on"),
+        _ => None,
+    }
 }
 
 impl Annotation {
@@ -92,6 +128,103 @@ impl Annotation {
     pub fn undo_requested(&self) -> bool {
         self.is_follow_up()
             && self.messages.last().and_then(|m| m.action.as_deref()) == Some("undo")
+    }
+
+    /// Adds or replaces the link to `other`; relation "none" removes it.
+    pub fn set_link(&mut self, other: &str, relation: &str, note: Option<String>) {
+        self.links.retain(|l| l.id != other);
+        if relation != "none" {
+            self.links.push(Link {
+                id: other.into(),
+                relation: relation.into(),
+                note,
+            });
+        }
+    }
+
+    /// Whether `other` was being worked on by another agent while this one's
+    /// change was made, so this one's diff may contain their edits too.
+    pub fn worked_alongside(&self, other: &Annotation) -> bool {
+        let (Some(start), Some(end)) = (self.claimed_at, self.done_at) else {
+            return false;
+        };
+        other.id != self.id
+            && other.agent.is_some()
+            && other.agent != self.agent
+            && other.claimed_at.is_some_and(|t| t < end)
+            && other.done_at.is_none_or(|t| t > start)
+    }
+
+    /// Why `other` may overlap or contradict this one. Empty when there's no sign of it.
+    pub fn overlap_with(&self, other: &Annotation) -> Vec<Overlap> {
+        let mut why = Vec::new();
+        if other.id == self.id {
+            return why;
+        }
+        if page_key(&self.url) == page_key(&other.url) {
+            let nested = |a: &str, b: &str| !b.is_empty() && a.starts_with(b);
+            if nested(&self.selector, &other.selector) || nested(&other.selector, &self.selector) {
+                why.push(Overlap::Element);
+            } else if self.doc_rect_overlaps(other) {
+                why.push(Overlap::Area);
+            }
+        }
+        let mine = where_from(&self.source);
+        if let Some(source) = &mine
+            && where_from(&other.source).as_ref() == Some(source)
+        {
+            why.push(Overlap::Source(source.clone()));
+        }
+        let shared: Vec<String> = other
+            .files
+            .iter()
+            .filter(|f| self.files.contains(f) || mine.as_ref() == Some(*f))
+            .cloned()
+            .collect();
+        if !shared.is_empty() {
+            why.push(Overlap::Files(shared));
+        }
+        why
+    }
+
+    fn doc_rect_overlaps(&self, other: &Annotation) -> bool {
+        let (ax, ay) = (self.rect.x + self.scroll_x, self.rect.y + self.scroll_y);
+        let (bx, by) = (other.rect.x + other.scroll_x, other.rect.y + other.scroll_y);
+        ax < bx + other.rect.width
+            && bx < ax + self.rect.width
+            && ay < by + other.rect.height
+            && by < ay + self.rect.height
+    }
+}
+
+/// A sign that two annotations may overlap or contradict each other.
+#[derive(Debug, PartialEq)]
+pub enum Overlap {
+    /// The same element, or one inside the other.
+    Element,
+    /// Overlapping areas on the same page.
+    Area,
+    /// The same source hint (template, part, pattern file).
+    Source(String),
+    /// Files both changes touched.
+    Files(Vec<String>),
+}
+
+impl Overlap {
+    /// At the same spot on the page, as opposed to the same code.
+    pub fn on_page(&self) -> bool {
+        matches!(self, Self::Element | Self::Area)
+    }
+}
+
+impl std::fmt::Display for Overlap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Element => f.write_str("same element, or one inside the other"),
+            Self::Area => f.write_str("overlapping area on the page"),
+            Self::Source(source) => write!(f, "same source: {source}"),
+            Self::Files(files) => write!(f, "changed the same files: {}", files.join(", ")),
+        }
     }
 }
 
@@ -206,5 +339,82 @@ mod tests {
             "resolution":null,"messages":[{"from":"claude","text":"Which one?","at":1},{"from":"user","text":"The left one","at":2}]}"#;
         let a: Annotation = serde_json::from_str(raw).unwrap();
         assert!(a.is_follow_up());
+    }
+
+    fn pin(id: &str, selector: &str, x: f64, source: &str) -> Annotation {
+        serde_json::from_value(json!({
+            "id": id, "created": 1, "status": "open", "url": "https://x.test/#top", "title": "t",
+            "prompt": "p", "mode": "element", "rect": { "x": x, "y": 10.0, "width": 100.0, "height": 40.0 },
+            "scroll_x": 0.0, "scroll_y": 0.0, "viewport_width": 800.0, "viewport_height": 600.0,
+            "device_pixel_ratio": 1.0, "selector": selector, "html": "", "text": "",
+            "source": { "chain": [{ "source": source }] }, "image": null, "resolution": null
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn overlap_by_element_area_source_and_changed_files() {
+        let title = pin("a-1", "main > h2 > a", 0.0, "patterns/query-loop.php");
+        let heading = pin("a-2", "main > h2", 500.0, "patterns/other.php");
+        let why = |a: &Annotation, b: &Annotation| -> Vec<String> {
+            a.overlap_with(b).iter().map(ToString::to_string).collect()
+        };
+        assert_eq!(
+            why(&title, &heading),
+            ["same element, or one inside the other"]
+        );
+
+        let beside = pin("a-3", "main > p", 50.0, "patterns/query-loop.php");
+        assert_eq!(
+            why(&title, &beside),
+            [
+                "overlapping area on the page",
+                "same source: patterns/query-loop.php"
+            ]
+        );
+
+        // The case from testing: different pins, different source hints, but both
+        // changes went into the same stylesheet. Only the touched files show it.
+        let (mut menu, mut post) = (
+            pin("a-4", "header a", 900.0, "parts/header.html"),
+            pin("a-5", "footer a", 0.0, "parts/footer.html"),
+        );
+        menu.files = vec!["mu-plugins/test.css".into()];
+        post.files = vec!["mu-plugins/test.css".into(), "mu-plugins/test.php".into()];
+        assert_eq!(
+            why(&post, &menu),
+            ["changed the same files: mu-plugins/test.css"]
+        );
+        assert!(post.overlap_with(&post).is_empty());
+    }
+
+    #[test]
+    fn work_windows_of_different_agents_overlap() {
+        let (mut mine, mut theirs) = (pin("a-1", "a", 0.0, ""), pin("a-2", "b", 0.0, ""));
+        (mine.agent, mine.claimed_at, mine.done_at) = (Some("one".into()), Some(100), Some(200));
+        (theirs.agent, theirs.claimed_at) = (Some("two".into()), Some(150));
+        assert!(
+            mine.worked_alongside(&theirs),
+            "still busy while mine finished"
+        );
+        theirs.done_at = Some(90);
+        theirs.claimed_at = Some(50);
+        assert!(!mine.worked_alongside(&theirs), "done before mine started");
+        theirs.agent = Some("one".into());
+        theirs.done_at = None;
+        assert!(!mine.worked_alongside(&theirs), "same agent");
+    }
+
+    #[test]
+    fn set_link_replaces_and_removes() {
+        let mut a = pin("a-1", "a", 0.0, "");
+        a.set_link("a-2", "related", None);
+        a.set_link("a-2", "conflicts", Some("blue vs red".into()));
+        assert_eq!(a.links.len(), 1);
+        assert_eq!(a.links[0].relation, "conflicts");
+        a.set_link("a-2", "none", None);
+        assert!(a.links.is_empty());
+        assert_eq!(inverse("depends_on"), Some("blocks"));
+        assert_eq!(inverse("nonsense"), None);
     }
 }

@@ -18,6 +18,11 @@
 		done: { color: '#00a32a', label: 'Done: check it' },
 		approved: { color: '#646970', label: 'Approved' },
 	};
+	// How a linked pin reads in the panel (see link_annotations).
+	const LINKS = {
+		conflicts: '⚠ Conflicts with', duplicates: '⧉ Duplicate of', depends_on: '⏳ Waits for',
+		blocks: '⛓ Needed by', related: '↔ Related to',
+	};
 	const STYLE_PROPS = ['display', 'position', 'width', 'height', 'margin', 'padding', 'font-family', 'font-size',
 		'font-weight', 'line-height', 'color', 'background-color', 'border', 'border-radius', 'gap', 'text-align'];
 	const send = (msg) => window.__annotate(JSON.stringify(msg));
@@ -109,6 +114,14 @@
 			.shot img { max-width: 100%; max-height: 240px; object-fit: contain; display: block; }
 			.prompt { font-size: 19px; font-weight: 650; line-height: 1.25; margin: 14px 0 6px; }
 			.where { font: 12px ui-monospace, Consolas, monospace; color: #646970; word-break: break-all; }
+			.agent { font-size: 12px; color: #646970; }
+			.links { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
+			.links:empty { display: none; }
+			.link { text-align: left; border: 1px solid #dcdcde; background: #fff; color: inherit; border-radius: 8px; padding: 7px 10px;
+				font: inherit; font-size: 13px; cursor: pointer; }
+			.link:disabled { cursor: default; }
+			.link.conflicts { border-color: #d63638; background: #fcf0f1; }
+			.link small { display: block; color: #646970; margin-top: 2px; }
 			.msgs { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }
 			.msg { max-width: 90%; padding: 8px 11px; border-radius: 12px; white-space: pre-wrap; }
 			.msg small { display: block; font-size: 11px; opacity: .65; margin-bottom: 2px; }
@@ -143,11 +156,12 @@
 			<div class="row"><span class="hint">Alt+arrows adjust · Ctrl+Enter sends</span><button class="btn cancel" title="Cancel (Esc)" aria-label="Cancel">✕</button><button class="btn send" title="Send to Claude (Ctrl+Enter)" aria-label="Send to Claude">➤</button></div></div>
 		<div class="panel" role="dialog" aria-label="Annotation">
 			<div class="tile">
-				<div class="head"><span class="num"></span><span class="chip"></span><button class="round close" aria-label="Close (Esc)">✕</button></div>
+				<div class="head"><span class="num"></span><span class="chip"></span><span class="agent"></span><button class="round close" aria-label="Close (Esc)">✕</button></div>
 				<div class="body">
 					<div class="shot"></div>
 					<div class="prompt"></div>
 					<div class="where"></div>
+					<div class="links"></div>
 					<div class="msgs"></div>
 				</div>
 				<div class="review"><button class="ok" title="Accept the change; the pin is finished">✓ Looks good</button><button class="undo" title="Ask Claude to revert the change">↶ Undo</button></div>
@@ -164,6 +178,8 @@
 			.outline.done { opacity: .5; }
 			.outline.approved { display: none; }
 			.pin.approved { opacity: .6; }
+			/* A pin an agent linked as conflicting with another: needs the user's call. */
+			.pin.conflict { box-shadow: 0 0 0 3px #fff, 0 0 0 5px #d63638; }
 			${statusCss}
 		</style>`;
 
@@ -389,7 +405,7 @@
 				outline.className = `outline ${p.status}`;
 				Object.assign(outline.style, { left: r.x + 'px', top: r.y + 'px', width: r.width + 'px', height: r.height + 'px' });
 				const pin = document.createElement('div');
-				pin.className = `pin ${p.status}`;
+				pin.className = `pin ${p.status}${(p.links || []).some((l) => l.relation === 'conflicts') ? ' conflict' : ''}`;
 				pin.textContent = String(p.n);
 				pin.title = `${STATUS[p.status]?.label || p.status}: ${p.prompt}`;
 				Object.assign(pin.style, { left: r.x + 'px', top: r.y + 'px' });
@@ -446,6 +462,11 @@
 			chip.textContent = status.label;
 			$('.prompt').textContent = p.prompt;
 			$('.where').textContent = p.where || p.selector;
+			$('.agent').textContent = p.agent || '';
+			// Linked pins on this page are buttons that open their panel.
+			$('.links').innerHTML = (p.links || []).map((l) => `<button class="link ${esc(l.relation)}" ${l.n ? `data-id="${esc(l.id)}"` : 'disabled'}>`
+				+ `${LINKS[l.relation] || esc(l.relation)} ${l.n ? '#' + l.n : esc(l.id)}${l.prompt ? ': ' + esc(l.prompt) : ''}`
+				+ `${l.note ? `<small>${esc(l.note)}</small>` : ''}</button>`).join('');
 			const shot = $('.shot');
 			if (images.has(p.id)) shot.innerHTML = `<img alt="What you selected" src="${images.get(p.id)}">`;
 			else { shot.textContent = 'Loading screenshot…'; send({ type: 'image', id: p.id }); }
@@ -472,6 +493,7 @@
 		$('.arrow.prev').addEventListener('click', () => step(-1));
 		$('.arrow.next').addEventListener('click', () => step(1));
 		$('.dots').addEventListener('click', (e) => { const id = e.target.dataset?.id; if (id) openPanel(id); });
+		$('.links').addEventListener('click', (e) => { const id = e.target.closest('.link')?.dataset.id; if (id) openPanel(id); });
 		$('.reply .send').addEventListener('click', sendReply);
 		$('.review .ok').addEventListener('click', () => panelId && send({ type: 'approve', id: panelId }));
 		$('.review .undo').addEventListener('click', () => panelId && send({ type: 'undo', id: panelId }));

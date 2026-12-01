@@ -36,6 +36,23 @@ pub fn tree(root: &Path) -> Option<String> {
     tree
 }
 
+/// Paths (relative to the repository root) that differ between two trees.
+pub fn changed_files(root: &Path, from: &str, to: &str) -> Vec<String> {
+    Command::new("git")
+        .args(["diff", "--name-only", from, to])
+        .current_dir(root)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

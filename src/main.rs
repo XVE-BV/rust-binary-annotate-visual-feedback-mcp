@@ -11,6 +11,7 @@
 
 mod model;
 mod snapshot;
+mod store;
 mod watch;
 
 use std::{
@@ -48,6 +49,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use store::{Claim, Owner, now_millis};
 use tokio::sync::{Mutex, Notify};
 
 const OVERLAY_JS: &str = include_str!("overlay.js");
@@ -72,14 +74,19 @@ struct Annotate {
     session: Arc<Mutex<Option<Session>>>,
     /// Project folder: watched for live reload.
     root: PathBuf,
-    /// Annotation JSON and WebP files.
+    /// Annotation JSON and WebP files, shared with other sessions (see store.rs).
     store: PathBuf,
     /// Browser profile (logins), shared by every project.
     profile: PathBuf,
-    /// Wakes wait_for_annotation when a new annotation or reply arrives.
+    /// Wakes wait_for_annotation when a new annotation or reply arrives in this
+    /// process; changes by other sessions are found by looking every second.
     arrived: Arc<Notify>,
     /// Live reload on code changes (the ⟳ button / live_reload tool).
     live: Arc<AtomicBool>,
+    /// This server process: claims belong to a session.
+    process: u32,
+    /// Name on this session's claims, unless the agent gives its own.
+    agent: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -92,6 +99,8 @@ struct OpenPageArgs {
 struct WaitArgs {
     /// Seconds to wait before giving up (default 120, max 600)
     timeout_secs: Option<u64>,
+    /// Your name on the pins you take, e.g. "frontend" (default: agent-<process id>)
+    agent: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -130,6 +139,18 @@ struct ClearArgs {
     url: Option<String>,
     /// Only annotations with this status: "open", "doing", "waiting", "done" or "approved"
     status: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct LinkArgs {
+    /// Annotation id
+    id: String,
+    /// The other annotation's id
+    other: String,
+    /// "conflicts" (they can't both be done as asked), "duplicates", "depends_on" (do the other one first), "related", or "none" to remove the link
+    relation: String,
+    /// Why, shown to the user in both pins' panels
+    note: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -178,13 +199,6 @@ fn text(s: impl Into<String>) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(s.into())])
 }
 
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 fn browser_executable() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
@@ -219,6 +233,7 @@ impl Annotate {
             .ok_or_else(|| anyhow::anyhow!("no local data dir"))?
             .join("xve-annotate")
             .join("profile");
+        let process = std::process::id();
         Ok(Self {
             session: Arc::new(Mutex::new(None)),
             root,
@@ -226,21 +241,48 @@ impl Annotate {
             profile,
             arrived: Arc::new(Notify::new()),
             live: Arc::new(AtomicBool::new(true)),
+            process,
+            agent: format!("agent-{process}"),
         })
     }
 
     fn load(&self, id: &str) -> Result<Annotation, ErrorData> {
-        let raw = std::fs::read_to_string(self.store.join(format!("{id}.json")))
-            .map_err(|_| ErrorData::invalid_params(format!("no annotation {id}"), None))?;
-        serde_json::from_str(&raw).map_err(internal)
+        store::load(&self.store, id)
+            .map_err(|_| ErrorData::invalid_params(format!("no annotation {id}"), None))
     }
 
     fn save(&self, a: &Annotation) -> Result<(), ErrorData> {
-        std::fs::write(
-            self.store.join(format!("{}.json", a.id)),
-            serde_json::to_string_pretty(a).map_err(internal)?,
-        )
-        .map_err(internal)
+        store::save(&self.store, a).map_err(internal)
+    }
+
+    /// Changes one annotation under its lock: other sessions may be changing it too.
+    async fn update(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Annotation) + Send + 'static,
+    ) -> Result<Annotation, ErrorData> {
+        let (dir, key) = (self.store.clone(), id.to_string());
+        tokio::task::spawn_blocking(move || store::update(&dir, &key, change))
+            .await
+            .map_err(internal)?
+            .map_err(|e| internal(format!("updating {id}: {e}")))
+    }
+
+    fn me(&self, agent: Option<&str>) -> Claim {
+        Claim {
+            agent: agent.map_or_else(|| self.agent.clone(), str::to_owned),
+            process: self.process,
+            at: now_millis(),
+        }
+    }
+
+    /// Git tree of the project as it is now (see snapshot.rs).
+    async fn snapshot(&self) -> Option<String> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || snapshot::tree(&root))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// All annotations, oldest first.
@@ -249,11 +291,13 @@ impl Annotate {
     }
 
     /// Deletes an annotation's JSON and image.
+    /// Deletes an annotation's JSON, image and claim.
     fn remove(&self, a: &Annotation) {
         let _ = std::fs::remove_file(self.store.join(format!("{}.json", a.id)));
         if let Some(image) = &a.image {
             let _ = std::fs::remove_file(self.store.join(image));
         }
+        store::release(&self.store, &a.id);
     }
 
     /// Deletes every annotation matching `pick`; returns how many.
@@ -263,11 +307,22 @@ impl Annotate {
         doomed.len()
     }
 
-    /// Full annotation as text, plus its image. A user reply is called out first.
+    /// Full annotation as text, plus its image. A user reply or Undo is called
+    /// out first, and annotations that may overlap or contradict it are listed.
     fn content(&self, a: &Annotation) -> Result<Vec<ContentBlock>, ErrorData> {
+        let all = self.all();
         let mut content = Vec::new();
         if a.undo_requested() {
+            let alongside: Vec<&str> = all
+                .iter()
+                .filter(|o| a.worked_alongside(o))
+                .map(|o| o.id.as_str())
+                .collect();
             let how = match (&a.baseline, &a.after) {
+                (Some(before), Some(after)) if !alongside.is_empty() => format!(
+                    " Other agents were changing the project at the same time ({}), so `git diff {before} {after}` may contain their work too: don't reverse it as a whole. Go through it per file and revert only your own lines by hand. Undo any database changes you made too. Then call resolve_annotation again.",
+                    alongside.join(", ")
+                ),
                 (Some(before), Some(after)) => format!(
                     " Your change is the difference between two git trees of the project: review it with `git diff {before} {after}`. From the project root, `git diff {before} {after} | git apply -R --check` tells whether it reverses cleanly; if so, run it without --check. If not, a later change touched the same files: revert only this change's lines by hand and keep the later work. Undo any database changes you made too. Then call resolve_annotation again."
                 ),
@@ -286,6 +341,13 @@ impl Annotate {
             content.push(ContentBlock::text(format!(
                 "Follow-up on {}: the user replied \"{reply}\". The whole thread is in messages.",
                 a.id
+            )));
+        }
+        let related = related_lines(a, &all);
+        if !related.is_empty() {
+            content.push(ContentBlock::text(format!(
+                "Related annotations. Check whether one conflicts with, duplicates or contradicts this one and record it with link_annotations; when two requests contradict, ask the user with reply_annotation(question=true) before changing anything. A pin another running agent has is theirs to change.\n{}",
+                related.join("\n")
             )));
         }
         content.push(ContentBlock::text(
@@ -349,17 +411,30 @@ impl Annotate {
     /// and whether live reload is on.
     async fn push_state(&self, page: &Page) {
         let url = page.url().await.ok().flatten().unwrap_or_default();
-        let pins: Vec<Value> = self
-            .all()
-            .into_iter()
+        let all = self.all();
+        let here: Vec<&Annotation> = all
+            .iter()
             .filter(|a| page_key(&a.url) == page_key(&url))
+            .collect();
+        let pins: Vec<Value> = here
+            .iter()
             .enumerate()
             .map(|(i, a)| {
+                // A linked pin on this page gets its number, so the panel can jump to it.
+                let links: Vec<Value> = a
+                    .links
+                    .iter()
+                    .map(|l| {
+                        let n = here.iter().position(|o| o.id == l.id).map(|p| p + 1);
+                        let prompt = all.iter().find(|o| o.id == l.id).map(|o| &o.prompt);
+                        json!({ "id": l.id, "relation": l.relation, "note": l.note, "n": n, "prompt": prompt })
+                    })
+                    .collect();
                 json!({
                     "id": a.id, "n": i + 1, "status": a.status, "prompt": a.prompt, "mode": a.mode,
                     "selector": a.selector, "x": a.rect.x + a.scroll_x, "y": a.rect.y + a.scroll_y,
                     "width": a.rect.width, "height": a.rect.height, "messages": a.messages,
-                    "where": where_from(&a.source),
+                    "where": where_from(&a.source), "agent": a.agent, "links": links,
                 })
             })
             .collect();
@@ -383,24 +458,83 @@ impl Annotate {
         }
     }
 
-    /// Marks an open annotation as picked up ("doing") and returns it in full.
-    async fn claim(&self, mut a: Annotation) -> Result<CallToolResult, ErrorData> {
-        let content = self.content(&a)?;
-        if a.status == "open" {
-            a.status = "doing".into();
-            // The project as it was before Claude's change, for an undo. Kept from
-            // the first pickup: follow-ups and undos compare against the original.
-            if a.baseline.is_none() {
-                let root = self.root.clone();
-                a.baseline = tokio::task::spawn_blocking(move || snapshot::tree(&root))
-                    .await
-                    .ok()
-                    .flatten();
+    /// Claims an annotation for this session and marks it "doing"; returns it in
+    /// full. None when another running session has it or won the race for it.
+    async fn take(
+        &self,
+        id: &str,
+        agent: Option<&str>,
+    ) -> Result<Option<CallToolResult>, ErrorData> {
+        let me = self.me(agent);
+        let took_over = match store::owner(&self.store, id, self.process) {
+            Owner::Free if store::try_claim(&self.store, id, &me).map_err(internal)? => None,
+            Owner::Mine => None,
+            Owner::Stale(old)
+                if store::take_over(&self.store, id, &old, &me).map_err(internal)? =>
+            {
+                Some(old.agent)
             }
-            self.save(&a)?;
+            _ => return Ok(None),
+        };
+        let a = self.load(id)?;
+        let mut content = self.content(&a)?;
+        if let Some(old) = &took_over {
+            content.insert(0, ContentBlock::text(format!(
+                "Taken over from {old}, whose session stopped. Check the thread and the project for work it may have left half done."
+            )));
+        }
+        if a.status == "open" || took_over.is_some() {
+            // The project before this change, for an undo. Kept from the first
+            // pickup: follow-ups and undos compare against the original.
+            let baseline = match a.baseline {
+                None => self.snapshot().await,
+                Some(_) => None,
+            };
+            let name = me.agent;
+            self.update(id, move |a| {
+                if a.status == "open" {
+                    a.status = "doing".into();
+                }
+                if a.baseline.is_none() {
+                    a.baseline = baseline;
+                    a.claimed_at = Some(now_millis());
+                }
+                if let Some(old) = took_over {
+                    a.messages.push(Message::new(
+                        "claude",
+                        format!("{name} took this over from {old}, whose session stopped."),
+                        now_millis(),
+                    ));
+                }
+                a.agent = Some(name);
+            })
+            .await?;
             self.push_current().await;
         }
-        Ok(CallToolResult::success(content))
+        Ok(Some(CallToolResult::success(content)))
+    }
+
+    /// Replies and resolves belong to the session that has the annotation; one
+    /// nobody has (or whose session stopped) is claimed on the way.
+    fn ensure_mine(&self, id: &str) -> Result<(), ErrorData> {
+        let me = self.me(None);
+        let mine = match store::owner(&self.store, id, self.process) {
+            Owner::Mine => true,
+            Owner::Free => store::try_claim(&self.store, id, &me).map_err(internal)?,
+            Owner::Stale(old) => store::take_over(&self.store, id, &old, &me).map_err(internal)?,
+            Owner::Other(_) => false,
+        };
+        if mine {
+            return Ok(());
+        }
+        let who =
+            store::claim_of(&self.store, id).map_or_else(|| "another agent".into(), |c| c.agent);
+        Err(ErrorData::invalid_request(
+            format!(
+                "{id} belongs to {who}, in another session that is still running. Leave it to that agent; link_annotations can record how it relates to yours."
+            ),
+            None,
+        ))
     }
 
     /// Screenshot with the overlay hidden, so pins don't end up in the picture.
@@ -476,6 +610,20 @@ impl Annotate {
         tokio::spawn(async move {
             while loads.next().await.is_some() {
                 this.push_state(&p).await;
+            }
+        });
+
+        // Other sessions claim, answer and resolve pins in the same folder: show it.
+        let (this, p) = (self.clone(), page.clone());
+        tokio::spawn(async move {
+            let mut seen = store::fingerprint(&this.store);
+            loop {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let now = store::fingerprint(&this.store);
+                if now != seen {
+                    seen = now;
+                    this.push_state(&p).await;
+                }
             }
         });
 
@@ -581,27 +729,32 @@ impl Annotate {
                     msg["text"].as_str().unwrap_or_default().trim()
                 };
                 if !reply.is_empty() {
-                    let mut a = self.load(id).map_err(|e| anyhow::anyhow!(e.message))?;
                     let mut message = Message::new("user", reply, now_millis());
                     if undo {
                         message = message.action("undo");
                     }
-                    a.messages.push(message);
-                    // Back in Claude's queue as a follow-up.
-                    a.status = "open".into();
-                    self.save(&a).map_err(|e| anyhow::anyhow!(e.message))?;
+                    // Back in the queue as a follow-up, for the agent that has it.
+                    self.update(id, move |a| {
+                        a.messages.push(message);
+                        a.status = "open".into();
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.message))?;
                     self.push_state(page).await;
                     self.arrived.notify_waiters();
                 }
             }
             Some("approve") => {
-                let mut a = self
-                    .load(msg["id"].as_str().unwrap_or_default())
-                    .map_err(|e| anyhow::anyhow!(e.message))?;
-                a.messages
-                    .push(Message::new("user", "Looks good.", now_millis()).action("approve"));
-                a.status = "approved".into();
-                self.save(&a).map_err(|e| anyhow::anyhow!(e.message))?;
+                let id = msg["id"].as_str().unwrap_or_default();
+                self.update(id, |a| {
+                    a.messages
+                        .push(Message::new("user", "Looks good.", now_millis()).action("approve"));
+                    a.status = "approved".into();
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!(e.message))?;
+                // Finished: no agent needs to hold it any more.
+                store::release(&self.store, id);
                 self.push_state(page).await;
             }
             _ => self.capture(page, raw).await?,
@@ -656,6 +809,11 @@ impl Annotate {
             messages: Vec::new(),
             baseline: None,
             after: None,
+            agent: None,
+            claimed_at: None,
+            done_at: None,
+            files: Vec::new(),
+            links: Vec::new(),
         };
         self.save(&a).map_err(|e| anyhow::anyhow!(e.message))?;
         self.push_state(page).await;
@@ -697,7 +855,7 @@ impl Annotate {
     }
 
     #[tool(
-        description = "Waits until the user sends an annotation, or replies in a pin's thread, then returns the oldest open one in full (prompt, conversation, page, selector, HTML, source hints, styles, image of the area) and marks it as being worked on (amber pin). Returns immediately when one is already waiting. Use reply_annotation to say what you're doing or to ask something; after the change, call resolve_annotation, then call this again for the next one."
+        description = "Waits until the user sends an annotation, or replies in a pin's thread, then returns the oldest one for you in full (prompt, conversation, page, selector, HTML, source hints, styles, image of the area, related annotations) and claims it for your session (amber pin). Several agents can wait at once: each pin goes to one of them, and replies come back to the agent that has the pin. Returns immediately when one is already waiting. Use reply_annotation to say what you're doing or to ask something; after the change, call resolve_annotation, then call this again for the next one."
     )]
     async fn wait_for_annotation(
         &self,
@@ -708,10 +866,23 @@ impl Annotate {
         loop {
             // Register for the wake-up before checking, so an arrival in between isn't missed.
             let arrived = self.arrived.notified();
-            if let Some(a) = self.all().into_iter().find(|a| a.status == "open") {
-                return self.claim(a).await;
+            for a in self.all() {
+                // "doing" with a stale claim: its agent's session stopped halfway.
+                let abandoned = a.status == "doing"
+                    && matches!(
+                        store::owner(&self.store, &a.id, self.process),
+                        Owner::Stale(_)
+                    );
+                if (a.status == "open" || abandoned)
+                    && let Some(found) = self.take(&a.id, args.agent.as_deref()).await?
+                {
+                    return Ok(found);
+                }
             }
-            if tokio::time::timeout_at(deadline, arrived).await.is_err() {
+            // Other sessions write to the same folder: look again every second.
+            let next = (tokio::time::Instant::now() + Duration::from_secs(1)).min(deadline);
+            let _ = tokio::time::timeout_at(next, arrived).await;
+            if tokio::time::Instant::now() >= deadline {
                 return Ok(text(
                     "No new annotation yet. Call wait_for_annotation again to keep waiting.",
                 ));
@@ -733,38 +904,56 @@ impl Annotate {
             .filter(|a| want == "all" || a.status == want)
             .map(|a| {
                 json!({ "id": a.id, "status": a.status, "url": a.url, "prompt": a.prompt, "selector": a.selector,
-                        "source": where_from(&a.source), "messages": a.messages.len() })
+                        "source": where_from(&a.source), "messages": a.messages.len(), "agent": a.agent,
+                        "links": a.links.iter().map(|l| format!("{} {}", l.relation, l.id)).collect::<Vec<_>>() })
             })
             .collect();
         Ok(text(serde_json::to_string_pretty(&rows).map_err(internal)?))
     }
 
     #[tool(
-        description = "Returns one annotation in full - prompt, conversation, page URL, rectangle, viewport, CSS selector, HTML and text of the selected element, source hints, computed styles - plus a WebP image of the selected area as the user saw it. Marks an open one as being worked on."
+        description = "Returns one annotation in full - prompt, conversation, page URL, rectangle, viewport, CSS selector, HTML and text of the selected element, source hints, computed styles, related annotations - plus a WebP image of the selected area as the user saw it. Claims an open one for your session; one another running agent has is returned read-only."
     )]
     async fn get_annotation(
         &self,
         Parameters(args): Parameters<IdArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let a = self.load(&args.id)?;
-        self.claim(a).await
+        let owner = store::owner(&self.store, &a.id, self.process);
+        let abandoned = a.status == "doing" && matches!(owner, Owner::Stale(_));
+        if (a.status == "open" || abandoned)
+            && let Some(found) = self.take(&a.id, None).await?
+        {
+            return Ok(found);
+        }
+        let mut content = self.content(&a)?;
+        if let Owner::Other(c) = owner {
+            content.insert(0, ContentBlock::text(format!(
+                "{} is {}'s, in another session that is still running: read it, but leave the change to that agent.",
+                a.id, c.agent
+            )));
+        }
+        Ok(CallToolResult::success(content))
     }
 
     #[tool(
-        description = "Writes to the user in an annotation's thread (they see it when they open the pin): what you're doing, or a question. With question=true the pin turns purple until the user answers; the answer comes back through wait_for_annotation as a follow-up."
+        description = "Writes to the user in an annotation's thread (they see it when they open the pin): what you're doing, or a question. With question=true the pin turns purple until the user answers; the answer comes back through wait_for_annotation as a follow-up. Only for annotations your session has (or nobody has)."
     )]
     async fn reply_annotation(
         &self,
         Parameters(args): Parameters<ReplyArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let mut a = self.load(&args.id)?;
-        a.messages
-            .push(Message::new("claude", args.message, now_millis()));
+        self.ensure_mine(&args.id)?;
         let question = args.question.unwrap_or(false);
-        if question {
-            a.status = "waiting".into();
-        }
-        self.save(&a)?;
+        let a = self
+            .update(&args.id, move |a| {
+                a.messages
+                    .push(Message::new("claude", args.message, now_millis()));
+                if question {
+                    a.status = "waiting".into();
+                }
+            })
+            .await?;
         self.push_current().await;
         Ok(text(if question {
             format!(
@@ -777,28 +966,92 @@ impl Annotate {
     }
 
     #[tool(
-        description = "Marks an annotation as done after the change is made; its pin turns green and the note appears in its thread. The user then accepts it (approved) or presses Undo, which comes back through wait_for_annotation with how to revert."
+        description = "Marks an annotation as done after the change is made; its pin turns green and the note appears in its thread. The user then accepts it (approved) or presses Undo, which comes back through wait_for_annotation with how to revert. Reports other annotations whose changes touched the same files."
     )]
     async fn resolve_annotation(
         &self,
         Parameters(args): Parameters<ResolveArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let mut a = self.load(&args.id)?;
-        a.status = "done".into();
-        // The project after Claude's change: with the baseline, the exact diff to undo.
-        let root = self.root.clone();
-        a.after = tokio::task::spawn_blocking(move || snapshot::tree(&root))
-            .await
-            .ok()
-            .flatten();
-        if let Some(note) = &args.note {
-            a.messages
-                .push(Message::new("claude", note.clone(), now_millis()));
-        }
-        a.resolution = args.note;
-        self.save(&a)?;
+        self.ensure_mine(&args.id)?;
+        // The project after the change: with the baseline, the exact diff to undo.
+        let baseline = self.load(&args.id)?.baseline;
+        let after = self.snapshot().await;
+        let files = match (baseline, after.clone()) {
+            (Some(from), Some(to)) => {
+                let root = self.root.clone();
+                tokio::task::spawn_blocking(move || snapshot::changed_files(&root, &from, &to))
+                    .await
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        let agent = self.agent.clone();
+        let a = self
+            .update(&args.id, move |a| {
+                a.status = "done".into();
+                a.after = after;
+                a.files = files;
+                a.done_at = Some(now_millis());
+                a.agent.get_or_insert(agent);
+                if let Some(note) = &args.note {
+                    a.messages
+                        .push(Message::new("claude", note.clone(), now_millis()));
+                }
+                a.resolution = args.note;
+            })
+            .await?;
         self.push_current().await;
-        Ok(text(format!("{} marked done.", a.id)))
+        let related = related_lines(&a, &self.all());
+        Ok(text(if related.is_empty() {
+            format!("{} marked done.", a.id)
+        } else {
+            format!(
+                "{} marked done. These may be affected by your change; check them and link_annotations where they conflict:\n{}",
+                a.id,
+                related.join("\n")
+            )
+        }))
+    }
+
+    #[tool(
+        description = "Links two annotations, on both sides: conflicts (they can't both be done as asked; ask the user which one wins), duplicates, depends_on (do the other one first), related; relation none removes the link. Every agent sees links in wait_for_annotation and get_annotation, and the user sees them in the pin's panel."
+    )]
+    async fn link_annotations(
+        &self,
+        Parameters(args): Parameters<LinkArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let back = match args.relation.as_str() {
+            "none" => "none",
+            relation => model::inverse(relation).ok_or_else(|| {
+                ErrorData::invalid_params(
+                    "relation must be conflicts, duplicates, depends_on, blocks, related or none",
+                    None,
+                )
+            })?,
+        };
+        if args.id == args.other {
+            return Err(ErrorData::invalid_params(
+                "an annotation can't link to itself",
+                None,
+            ));
+        }
+        self.load(&args.other)?;
+        let (other, relation, note) =
+            (args.other.clone(), args.relation.clone(), args.note.clone());
+        self.update(&args.id, move |a| a.set_link(&other, &relation, note))
+            .await?;
+        let id = args.id.clone();
+        self.update(&args.other, move |a| a.set_link(&id, back, args.note))
+            .await?;
+        self.push_current().await;
+        Ok(text(if back == "none" {
+            format!("Unlinked {} and {}.", args.id, args.other)
+        } else {
+            format!(
+                "{} {} {}; {} shows it too.",
+                args.id, args.relation, args.other, args.other
+            )
+        }))
     }
 
     #[tool(description = "Deletes an annotation and its image, e.g. a test or a duplicate.")]
@@ -973,11 +1226,27 @@ impl Annotate {
     }
 
     #[tool(
-        description = "Shows where annotations are stored, whether the annotate window is open and on which page, whether live reload is on, and how many annotations are open, in progress, waiting for the user and done."
+        description = "Shows where annotations are stored, whether the annotate window is open and on which page, whether live reload is on, how many annotations there are per status, which agents hold which pins, and the command that pings you about new ones."
     )]
     async fn status(&self) -> Result<CallToolResult, ErrorData> {
         let all = self.all();
         let count = |s: &str| all.iter().filter(|a| a.status == s).count();
+        let claims: Vec<Value> = all
+            .iter()
+            .filter_map(|a| {
+                let c = store::claim_of(&self.store, &a.id)?;
+                let session = if c.process == self.process {
+                    "this session"
+                } else if store::alive(&self.store, c.process) {
+                    "another session"
+                } else {
+                    "stopped (can be taken over)"
+                };
+                Some(
+                    json!({ "id": a.id, "status": a.status, "agent": c.agent, "session": session }),
+                )
+            })
+            .collect();
         let page = match self.current().await {
             Ok(p) => p.url().await.ok().flatten(),
             Err(_) => None,
@@ -986,13 +1255,52 @@ impl Annotate {
             serde_json::to_string_pretty(&json!({
                 "storage": self.store, "watching": self.root, "browser_profile": self.profile,
                 "window_open": page.is_some(), "page": page, "live_reload": self.live.load(Ordering::Relaxed),
+                "agent": self.agent, "claims": claims,
                 "annotations": { "open": count("open"), "doing": count("doing"), "waiting": count("waiting"), "done": count("done"), "approved": count("approved") },
-                "ping_command": ping_command(&self.store),
+                "ping_command": ping_command(&self.store, self.process),
                 "version": env!("CARGO_PKG_VERSION"),
             }))
             .map_err(internal)?,
         ))
     }
+}
+
+/// Annotations linked to `a`, then ones that may overlap it: one line each.
+fn related_lines(a: &Annotation, all: &[Annotation]) -> Vec<String> {
+    let line = |o: &Annotation, why: &str| {
+        let who = o
+            .agent
+            .as_deref()
+            .map(|g| format!(", {g}"))
+            .unwrap_or_default();
+        format!("- {} [{}{who}] \"{}\": {why}", o.id, o.status, o.prompt)
+    };
+    let mut lines: Vec<String> = a
+        .links
+        .iter()
+        .filter_map(|l| {
+            let o = all.iter().find(|o| o.id == l.id)?;
+            let note = l
+                .note
+                .as_deref()
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default();
+            Some(line(o, &format!("linked as {}{note}", l.relation)))
+        })
+        .collect();
+    for o in all.iter().filter(|o| !a.links.iter().any(|l| l.id == o.id)) {
+        let mut why = a.overlap_with(o);
+        // Approved work matters only at the same spot on the page, where a new
+        // request may undo what the user accepted.
+        if o.status == "approved" {
+            why.retain(model::Overlap::on_page);
+        }
+        if !why.is_empty() {
+            let why: Vec<String> = why.iter().map(ToString::to_string).collect();
+            lines.push(line(o, &why.join("; ")));
+        }
+    }
+    lines
 }
 
 #[tool_handler]
@@ -1004,33 +1312,51 @@ async fn main() -> anyhow::Result<()> {
     if args.get(1).map(String::as_str) == Some("wait") {
         return wait_cli(&args[2..]).await;
     }
-    let service = Annotate::new()?.serve(stdio()).await?;
+    let annotate = Annotate::new()?;
+    let store_dir = annotate.store.clone();
+    // Tells other sessions this one is alive, so its claims stay its own.
+    let beat_dir = store_dir.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = store::beat(&beat_dir) {
+                eprintln!("annotate: heartbeat failed: {e}");
+            }
+            tokio::time::sleep(store::BEAT_EVERY).await;
+        }
+    });
+    let service = annotate.serve(stdio()).await?;
     service.waiting().await?;
+    store::stop_beating(&store_dir);
     // Give the browser handler a moment to close cleanly.
     tokio::time::sleep(Duration::from_millis(100)).await;
     Ok(())
 }
 
 /// The command Claude runs in the background to be pinged when the user sends
-/// something: `annotate wait` exits as soon as an annotation is open.
-fn ping_command(store: &std::path::Path) -> String {
+/// something for this session: `annotate wait` exits as soon as there is one.
+fn ping_command(store: &std::path::Path, process: u32) -> String {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("annotate"));
-    format!("\"{}\" wait --dir \"{}\"", exe.display(), store.display())
+    format!(
+        "\"{}\" wait --dir \"{}\" --owner {process}",
+        exe.display(),
+        store.display()
+    )
 }
 
-/// `annotate wait [--dir <.annotate folder>] [--timeout <seconds>]`: blocks until
-/// an annotation is open (new, or the user replied or pressed Undo), prints one
-/// line about it and exits 0. Exits 2 after the timeout (default an hour).
+/// `annotate wait [--dir <.annotate folder>] [--owner <server pid>] [--timeout <seconds>]`:
+/// blocks until an annotation is open (new, or the user replied or pressed
+/// Undo), prints one line about it and exits 0. With --owner, pins another
+/// running session has don't count. Exits 2 after the timeout (default an hour).
 async fn wait_cli(args: &[String]) -> anyhow::Result<()> {
-    let (mut dir, mut timeout) = (None, 3600u64);
+    const USAGE: &str = "usage: annotate wait [--dir <.annotate folder>] [--owner <server pid>] [--timeout <seconds>]";
+    let (mut dir, mut owner, mut timeout) = (None, None, 3600u64);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--dir" => dir = it.next().map(PathBuf::from),
+            "--owner" => owner = it.next().and_then(|p| p.parse::<u32>().ok()),
             "--timeout" => timeout = it.next().and_then(|t| t.parse().ok()).unwrap_or(timeout),
-            other => anyhow::bail!(
-                "unknown argument {other}; usage: annotate wait [--dir <.annotate folder>] [--timeout <seconds>]"
-            ),
+            other => anyhow::bail!("unknown argument {other}; {USAGE}"),
         }
     }
     let dir = match dir {
@@ -1040,11 +1366,14 @@ async fn wait_cli(args: &[String]) -> anyhow::Result<()> {
             None => std::env::current_dir()?.join(".annotate"),
         },
     };
+    let for_us = |a: &Annotation| {
+        owner.is_none_or(|pid| !matches!(store::owner(&dir, &a.id, pid), Owner::Other(_)))
+    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
     loop {
         if let Some(a) = model::load_all(&dir)
             .into_iter()
-            .find(|a| a.status == "open")
+            .find(|a| a.status == "open" && for_us(a))
         {
             let what = if a.undo_requested() {
                 "undo requested on".to_string()
