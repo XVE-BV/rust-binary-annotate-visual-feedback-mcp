@@ -7,7 +7,10 @@
 // Talking to the server: window.__annotate(json) sends; the server answers by
 // setting data-annotate-* attributes on <html>, which a MutationObserver reads.
 (() => {
-	if (window.__annotateLoaded) return;
+	// Top frame only: a same-origin iframe (the Site Editor canvas, a preview)
+	// would get its own dock, and its annotations would carry the frame's URL
+	// and frame-relative coordinates.
+	if (window !== window.top || window.__annotateLoaded) return;
 	window.__annotateLoaded = true;
 
 	const ACCENT = '#2271b1';
@@ -472,7 +475,13 @@
 				+ `${LINKS[l.relation] || esc(l.relation)} ${l.n ? '#' + l.n : esc(l.id)}${l.prompt ? ': ' + esc(l.prompt) : ''}`
 				+ `${l.note ? `<small>${esc(l.note)}</small>` : ''}</button>`).join('');
 			const shot = $('.shot');
-			if (images.has(p.id)) shot.innerHTML = `<img alt="What you selected" src="${images.get(p.id)}">`;
+			if (images.has(p.id)) {
+				// Built as an element: the source string must never become markup.
+				const img = document.createElement('img');
+				img.alt = 'What you selected';
+				img.src = images.get(p.id);
+				shot.replaceChildren(img);
+			}
 			else { shot.textContent = 'Loading screenshot…'; send({ type: 'image', id: p.id }); }
 			const msgs = p.messages || [];
 			$('.msgs').innerHTML = msgs.length
@@ -568,7 +577,10 @@
 				if (name === 'data-annotate-hidden') ui.style.visibility = pinsHost.style.visibility = 'hidden';
 				if (name === 'data-annotate-image') {
 					const img = read(name);
-					if (img?.id) { images.set(img.id, img.src); if (img.id === panelId) renderPanel(); }
+					if (img?.id && typeof img.src === 'string' && img.src.startsWith('data:image/')) {
+						images.set(img.id, img.src);
+						if (img.id === panelId) renderPanel();
+					}
 				}
 				if (name === 'data-annotate-toast') {
 					const t = read(name);

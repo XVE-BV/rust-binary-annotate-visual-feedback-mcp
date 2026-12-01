@@ -50,12 +50,23 @@ pub enum Owner {
     Stale(Claim),
 }
 
-fn json_path(dir: &Path, id: &str) -> PathBuf {
-    dir.join(format!("{id}.json"))
+/// Annotation ids are `a-` and digits. Ids arrive from MCP tool arguments and
+/// from the page, so every path built from one goes through here: "../x" or
+/// an absolute path must never reach the file system.
+pub fn valid_id(id: &str) -> bool {
+    id.strip_prefix("a-")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn claim_path(dir: &Path, id: &str) -> PathBuf {
-    dir.join(format!("{id}.claim"))
+/// `<dir>/<id><suffix>`, for a valid id only.
+fn file(dir: &Path, id: &str, suffix: &str) -> io::Result<PathBuf> {
+    if !valid_id(id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{id:?} is not an annotation id"),
+        ));
+    }
+    Ok(dir.join(format!("{id}{suffix}")))
 }
 
 fn beat_path(dir: &Path, process: u32) -> PathBuf {
@@ -82,18 +93,20 @@ fn retry<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 }
 
 pub fn load(dir: &Path, id: &str) -> io::Result<Annotation> {
-    let raw = retry(|| fs::read_to_string(json_path(dir, id)))?;
+    let path = file(dir, id, ".json")?;
+    let raw = retry(|| fs::read_to_string(&path))?;
     serde_json::from_str(&raw).map_err(io::Error::other)
 }
 
 /// Writes through a temp file and a rename, so a reader never sees half a file.
 pub fn save(dir: &Path, a: &Annotation) -> io::Result<()> {
-    let tmp = dir.join(format!("{}.json.tmp-{}", a.id, std::process::id()));
+    let path = file(dir, &a.id, ".json")?;
+    let tmp = file(dir, &a.id, &format!(".json.tmp-{}", std::process::id()))?;
     fs::write(
         &tmp,
         serde_json::to_vec_pretty(a).map_err(io::Error::other)?,
     )?;
-    retry(|| fs::rename(&tmp, json_path(dir, &a.id)))
+    retry(|| fs::rename(&tmp, &path))
 }
 
 /// Holds `<id>.lock` until dropped.
@@ -101,7 +114,7 @@ struct Lock(PathBuf);
 
 impl Lock {
     fn acquire(dir: &Path, id: &str) -> io::Result<Self> {
-        let path = dir.join(format!("{id}.lock"));
+        let path = file(dir, id, ".lock")?;
         for _ in 0..250 {
             match fs::OpenOptions::new()
                 .write(true)
@@ -168,39 +181,58 @@ pub fn update_if(
 }
 
 pub fn claim_of(dir: &Path, id: &str) -> Option<Claim> {
-    serde_json::from_str(&retry(|| fs::read_to_string(claim_path(dir, id))).ok()?).ok()
+    let path = file(dir, id, ".claim").ok()?;
+    serde_json::from_str(&retry(|| fs::read_to_string(&path)).ok()?).ok()
 }
 
 /// Claims a free annotation for `me`. True when `me` got it.
 pub fn try_claim(dir: &Path, id: &str, me: &Claim) -> io::Result<bool> {
+    let path = file(dir, id, ".claim")?;
     // Unique per call: agents in one session claim from the same process.
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let call = CALLS.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!("{id}.claim.tmp-{}-{call}", me.process));
-    fs::write(&tmp, serde_json::to_vec(me).map_err(io::Error::other)?)?;
+    let tmp = file(dir, id, &format!(".claim.tmp-{}-{call}", me.process))?;
+    let body = serde_json::to_vec(me).map_err(io::Error::other)?;
+    fs::write(&tmp, &body)?;
     // A hard link fails when the target exists: atomic, and the content is complete.
-    let linked = fs::hard_link(&tmp, claim_path(dir, id));
+    let linked = fs::hard_link(&tmp, &path);
     let _ = fs::remove_file(&tmp);
     match linked {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(e),
+        // No hard links on this file system (FAT, exFAT, some network shares):
+        // create_new is atomic too; a reader may see the file empty for a moment.
+        Err(_) => match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                io::Write::write_all(&mut f, &body)?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        },
     }
 }
 
 /// Takes over a claim whose session stopped. True when `me` got it.
 pub fn take_over(dir: &Path, id: &str, stale: &Claim, me: &Claim) -> io::Result<bool> {
+    let path = file(dir, id, ".claim")?;
     // Under the lock, so two agents taking over at once can't remove each other's new claim.
     let _lock = Lock::acquire(dir, id)?;
     if claim_of(dir, id).as_ref() == Some(stale) {
-        retry(|| fs::remove_file(claim_path(dir, id)))?;
+        retry(|| fs::remove_file(&path))?;
     }
     try_claim(dir, id, me)
 }
 
 /// Drops the claim, e.g. when the user approved the change or the pin is deleted.
 pub fn release(dir: &Path, id: &str) {
-    let _ = retry(|| fs::remove_file(claim_path(dir, id)));
+    if let Ok(path) = file(dir, id, ".claim") {
+        let _ = retry(|| fs::remove_file(&path));
+    }
 }
 
 pub fn owner(dir: &Path, id: &str, process: u32) -> Owner {
@@ -330,6 +362,34 @@ mod tests {
         assert_eq!(owner(&dir, "a-1", 1), Owner::Other(me));
         assert!(!try_claim(&dir, "a-1", &claim("late", 1)).unwrap());
         stop_beating(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ids_that_are_not_annotation_ids_never_reach_the_file_system() {
+        let dir = temp_store("ids");
+        assert!(valid_id("a-1796148199695"));
+        for bad in [
+            "../escape",
+            "a-1/../../x",
+            "a-",
+            "a-12x",
+            "C:\\x",
+            "/etc/x",
+            "b-1",
+            "",
+        ] {
+            assert!(!valid_id(bad), "{bad:?}");
+            let err = try_claim(&dir, bad, &claim("x", 1)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+            assert!(load(&dir, bad).is_err() && claim_of(&dir, bad).is_none());
+            assert!(update(&dir, bad, |_| {}).is_err());
+            release(&dir, bad);
+        }
+        // Nothing was created next to the store or inside it.
+        let parent = dir.parent().unwrap();
+        assert!(!parent.join("escape.claim").exists() && !parent.join("escape.lock").exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }
