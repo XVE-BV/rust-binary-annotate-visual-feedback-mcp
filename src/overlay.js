@@ -7,7 +7,10 @@
 // Talking to the server: window.__annotate(json) sends; the server answers by
 // setting data-annotate-* attributes on <html>, which a MutationObserver reads.
 (() => {
-	if (window.__annotateLoaded) return;
+	// Top frame only: a same-origin iframe (the Site Editor canvas, a preview)
+	// would get its own dock, and its annotations would carry the frame's URL
+	// and frame-relative coordinates.
+	if (window !== window.top || window.__annotateLoaded) return;
 	window.__annotateLoaded = true;
 
 	const ACCENT = '#2271b1';
@@ -35,6 +38,10 @@
 		const pinsHost = document.createElement('div');
 		pinsHost.style.cssText = 'all:initial;position:absolute;left:0;top:0;width:0;height:0;z-index:2147483646;pointer-events:none;';
 		html.append(pinsHost, ui);
+		// The top layer: above every stacking context the page makes, and fixed to
+		// the viewport even when the page puts a transform on <html> or <body>.
+		// The inline `all:initial` above undoes the browser's [popover] styles.
+		try { ui.popover = 'manual'; ui.showPopover(); } catch { /* no popover support: z-index only */ }
 
 		const root = ui.attachShadow({ mode: 'closed' });
 		const pins = pinsHost.attachShadow({ mode: 'closed' });
@@ -54,11 +61,14 @@
 				border: 1px solid rgba(255,255,255,.12); border-radius: 999px; background: #272727; color: #fff;
 				box-shadow: 0 8px 24px rgba(0,0,0,.5); transform: translateY(64%);
 				transition: transform .15s ease, box-shadow .15s ease; }
-			.dock:hover, .dock:focus-within, .dock.up { transform: translateY(-10px); box-shadow: 0 14px 32px rgba(0,0,0,.5); }
-			/* Invisible strip below the pill, moving with it: once raised it fills the
-			   gap to the window edge, so the pointer there keeps it up instead of the
-			   pill rising, losing the hover, sinking and rising again. */
-			.dock::after { content: ''; position: absolute; left: 0; right: 0; top: 100%; height: 16px; }
+			.dock:hover, .dock:has(:focus-visible), .dock.up { transform: translateY(-10px); box-shadow: 0 14px 32px rgba(0,0,0,.5); }
+			/* Invisible strip under the pill's lower half and below it, moving with it:
+			   once raised it fills the gap to the window edge and the notches beside the
+			   round bottom corners, so the pointer there keeps it up instead of the pill
+			   rising, losing the hover, sinking and rising again. Behind the buttons, and
+			   inert while .up holds the pill, so the gap still reaches the drawing layer. */
+			.dock::after { content: ''; position: absolute; z-index: -1; left: -1px; right: -1px; top: 50%; bottom: -16px; }
+			.dock.up::after { pointer-events: none; }
 			.dock button { border: 0; background: transparent; color: inherit; cursor: pointer; height: 38px; font: 500 14px/1 system-ui, sans-serif;
 				border-left: 1px solid rgba(255,255,255,.12); display: grid; place-items: center; }
 			.dock button:hover:not(:disabled) { background: rgba(255,255,255,.06); }
@@ -193,7 +203,7 @@
 		const pop = $('.pop'), target = $('.target'), text = $('.pop textarea');
 		const panel = $('.panel'), body = $('.body'), replyText = $('.reply textarea');
 		let active = false, start = null, sel = null, cycle = null;
-		let pinList = [], panelId = null, armed = null, liveOn = true;
+		let pinList = [], panelId = null, armed = null, liveOn = true, sending = null;
 		const images = new Map();
 
 		const own = (el) => el === ui || el === pinsHost;
@@ -204,9 +214,10 @@
 		const plural = (n) => `${n} annotation${n === 1 ? '' : 's'}`;
 		const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-		// Live reload waits while the user is typing, so a reload never eats a prompt.
+		// Live reload waits while the user is typing, or a prompt is on its way
+		// to the server, so a reload never eats a prompt or a reply draft.
 		function updateBusy() {
-			const busy = !!sel || replyText.value.trim() !== '';
+			const busy = !!sel || !!sending || (!!panelId && replyText.value.trim() !== '');
 			if (busy) html.setAttribute('data-annotate-busy', '1');
 			else html.removeAttribute('data-annotate-busy');
 		}
@@ -219,8 +230,10 @@
 
 		function setActive(on) {
 			active = on;
+			// Annotate mode survives a live reload.
+			try { if (on) sessionStorage.setItem('annotate-active', '1'); else sessionStorage.removeItem('annotate-active'); } catch { /* storage blocked */ }
 			fab.classList.toggle('on', on);
-			dock.classList.toggle('up', on);
+			dock.classList.toggle('up', on || !!armed);
 			fab.textContent = on ? '✕ Stop annotating' : '✎ Annotate';
 			layer.style.display = on ? 'block' : 'none';
 			if (!on) { hover.style.display = box.style.display = pop.style.display = badge.style.display = 'none'; sel = cycle = null; updateBusy(); }
@@ -261,19 +274,26 @@
 			return el;
 		}
 
-		function selectorFor(el) {
+		// The shortest path from the element up that matches it and nothing else,
+		// so the pin, the server's inspect and Claude all find the same element.
+		function selectorFor(target) {
 			const parts = [];
-			while (el && el.nodeType === 1 && el !== document.body && parts.length < 6) {
-				if (el.id) { parts.unshift('#' + CSS.escape(el.id)); break; }
-				let part = el.localName;
-				const cls = [...el.classList].filter((c) => !/^wp-container-|^is-layout-/.test(c)).slice(0, 2);
-				if (cls.length) part += '.' + cls.map((c) => CSS.escape(c)).join('.');
-				const same = el.parentElement ? [...el.parentElement.children].filter((s) => s.localName === el.localName) : [];
-				if (same.length > 1) part += `:nth-of-type(${same.indexOf(el) + 1})`;
+			const unique = (s) => { try { return document.querySelector(s) === target; } catch { return false; } };
+			for (let el = target; el && el.nodeType === 1 && el !== document.body && el !== html; el = el.parentElement) {
+				// getAttribute: el.id can be a form control named "id".
+				const id = el.getAttribute('id');
+				let part = id ? '#' + CSS.escape(id) : el.localName;
+				if (!id) {
+					const cls = [...el.classList].filter((c) => !/^wp-container-|^is-layout-/.test(c)).slice(0, 2);
+					if (cls.length) part += '.' + cls.map((c) => CSS.escape(c)).join('.');
+					const same = el.parentElement ? [...el.parentElement.children].filter((s) => s.localName === el.localName) : [];
+					if (same.length > 1) part += `:nth-of-type(${same.indexOf(el) + 1})`;
+				}
 				parts.unshift(part);
-				el = el.parentElement;
+				if (unique(parts.join(' > '))) return parts.join(' > ');
 			}
-			return parts.join(' > ') || 'body';
+			const full = 'body > ' + parts.join(' > ');
+			return parts.length && unique(full) ? full : parts.join(' > ') || 'body';
 		}
 
 		// Source hints the site adds as data-annotate-* attributes (nearest first),
@@ -297,7 +317,8 @@
 
 		// ── Selecting and prompting ─────────────────────────────────────────
 		function openPrompt(el, rect, mode) {
-			sel = { el, rect, mode };
+			// The scroll position at selection: an area follows the page if it scrolls.
+			sel = { el, rect, mode, sx: scrollX, sy: scrollY };
 			cycle = null;
 			show(box, rect);
 			hover.style.display = badge.style.display = 'none';
@@ -343,7 +364,8 @@
 			const r = { x: Math.min(start.x, e.clientX), y: Math.min(start.y, e.clientY), width: Math.abs(e.clientX - start.x), height: Math.abs(e.clientY - start.y) };
 			start = null;
 			box.style.display = 'none';
-			if (r.width >= 6 || r.height >= 6) { openPrompt(elementFor(r), r, 'area'); return; }
+			// Both sides: a click that slid a few pixels is a click, not a sliver of area.
+			if (r.width >= 6 && r.height >= 6) { openPrompt(elementFor(r), r, 'area'); return; }
 			if (e.ctrlKey || e.metaKey) {
 				// Ctrl+click: step through the elements stacked under the cursor.
 				if (!cycle || Math.hypot(e.clientX - cycle.x, e.clientY - cycle.y) > 4) cycle = { x: e.clientX, y: e.clientY, stack: stackAt(e.clientX, e.clientY), i: 0 };
@@ -367,7 +389,8 @@
 		function sendPrompt() {
 			const prompt = text.value.trim();
 			if (!prompt || !sel) return;
-			const { rect, mode, el } = sel;
+			const { mode, el } = sel;
+			const rect = selRect();
 			const ref = 'r' + Date.now();
 			const payload = {
 				ref, prompt, mode, rect,
@@ -375,20 +398,29 @@
 				scroll_x: scrollX, scroll_y: scrollY,
 				viewport_width: innerWidth, viewport_height: innerHeight, device_pixel_ratio: devicePixelRatio,
 				selector: selectorFor(el),
-				html: el.outerHTML.slice(0, 3000),
-				text: (el.innerText || '').trim().slice(0, 500),
+				// toWellFormed: a cut through an emoji would leave half a surrogate pair,
+				// which the server can't parse, and the annotation would be lost.
+				html: el.outerHTML.slice(0, 3000).toWellFormed(),
+				text: (el.innerText || '').trim().slice(0, 500).toWellFormed(),
 				source: sourceFor(el),
 				styles: stylesFor(el),
 			};
+			// Busy until the server has it (ack), so a reload can't land mid-capture.
+			sending = setTimeout(sent, 4000); // in case no ack comes
 			cancel();
 			// Hide the whole overlay so the screenshot shows the page as the user saw it.
 			ui.style.display = pinsHost.style.display = 'none';
-			requestAnimationFrame(() => requestAnimationFrame(() => {
-				send(payload);
-				setTimeout(() => { ui.style.display = pinsHost.style.display = ''; }, 4000); // in case no ack comes
-			}));
+			requestAnimationFrame(() => requestAnimationFrame(() => send(payload)));
 		}
 
+		function sent() {
+			clearTimeout(sending);
+			sending = null;
+			ui.style.display = pinsHost.style.display = '';
+			updateBusy();
+		}
+
+		// ── Pins and the side panel ─────────────────────────────────────────
 		// ── Pins and the side panel ─────────────────────────────────────────
 		function renderPins() {
 			// After a reload the overlay starts before the server sends the pins;
@@ -396,13 +428,23 @@
 			const raw = html.getAttribute('data-annotate-pins');
 			if (raw === null) return;
 			try { pinList = JSON.parse(raw); } catch { pinList = []; }
+			placePins();
+			updateTrash();
+			panelForPins();
+		}
+
+		// Pins follow their element (sticky headers, inner scrollers, layout
+		// changes): placed again on scroll and resize, once per frame.
+		function placePins() {
 			pins.innerHTML = pinStyle;
 			pinList.forEach((p) => {
 				let r = { x: p.x, y: p.y, width: p.width, height: p.height };
 				if (p.mode === 'element') {
 					try {
 						const el = document.querySelector(p.selector);
-						if (el) { const b = el.getBoundingClientRect(); r = { x: b.left + scrollX, y: b.top + scrollY, width: b.width, height: b.height }; }
+						const b = el?.getBoundingClientRect();
+						// A hidden element (closed menu, other tab) has no box: keep the stored spot.
+						if (b && (b.width || b.height)) r = { x: b.left + scrollX, y: b.top + scrollY, width: b.width, height: b.height };
 					} catch { /* invalid selector: keep the stored position */ }
 				}
 				const outline = document.createElement('div');
@@ -416,7 +458,18 @@
 				pin.addEventListener('click', () => openPanel(p.id));
 				pins.append(outline, pin);
 			});
-			updateTrash();
+		}
+		let placing = 0;
+		const schedulePlace = () => { if (!placing) placing = requestAnimationFrame(() => { placing = 0; placePins(); }); };
+
+		// The selection as it sits in the viewport now: an area keeps its place on
+		// the page when the page scrolls, an element is measured again.
+		function selRect() {
+			if (sel.mode === 'element') return rectOf(sel.el);
+			return { ...sel.rect, x: sel.rect.x - (scrollX - sel.sx), y: sel.rect.y - (scrollY - sel.sy) };
+		}
+
+		function panelForPins() {
 			if (panelId) {
 				if (pinList.some((p) => p.id === panelId)) {
 					renderPanel();
@@ -442,6 +495,7 @@
 			panelId = null;
 			try { sessionStorage.removeItem('annotate-panel'); } catch { /* storage blocked */ }
 			panel.classList.remove('open');
+			updateBusy();
 		}
 
 		function step(delta) {
@@ -472,7 +526,14 @@
 				+ `${LINKS[l.relation] || esc(l.relation)} ${l.n ? '#' + l.n : esc(l.id)}${l.prompt ? ': ' + esc(l.prompt) : ''}`
 				+ `${l.note ? `<small>${esc(l.note)}</small>` : ''}</button>`).join('');
 			const shot = $('.shot');
-			if (images.has(p.id)) shot.innerHTML = `<img alt="What you selected" src="${images.get(p.id)}">`;
+			if (images.has(p.id)) {
+				// Built as an element: the source string must never become markup.
+				const img = document.createElement('img');
+				img.alt = 'What you selected';
+				img.src = images.get(p.id);
+				shot.replaceChildren(img);
+			}
+			else if (p.image === false) shot.textContent = 'No screenshot: the area was too large to capture, or the capture failed.';
 			else { shot.textContent = 'Loading screenshot…'; send({ type: 'image', id: p.id }); }
 			const msgs = p.messages || [];
 			$('.msgs').innerHTML = msgs.length
@@ -512,6 +573,8 @@
 		function updateLive() {
 			live.classList.toggle('off', !liveOn);
 			live.dataset.tip = liveOn ? 'Live reload is on: code changes update this page' : 'Live reload is off';
+			// The pointer is still on the button when the new state arrives.
+			if (!armed && live.matches(':hover')) tip.textContent = live.dataset.tip;
 		}
 		function disarm() {
 			clearTimeout(armed);
@@ -548,9 +611,17 @@
 			else if (e.altKey && e.key.startsWith('Arrow')) { e.preventDefault(); adjust(e.key); }
 		});
 		addEventListener('keydown', (e) => {
-			if (e.altKey && (e.key === 'a' || e.key === 'A')) { e.preventDefault(); setActive(!active); }
+			// e.code: on macOS Option+A types "å", so e.key is never "a" there.
+			if (e.altKey && e.code === 'KeyA') { e.preventDefault(); setActive(!active); }
 			if (e.key === 'Escape' && !sel) { if (panelId) closePanel(); else if (active) setActive(false); }
 		}, true);
+		// Keys, focus and clicks inside the overlay are its own: the page's
+		// shortcuts, focus traps and click-outside handlers must not see them.
+		// (Our Alt+A and Escape listener above runs in the capture phase, first.)
+		for (const type of ['keydown', 'keyup', 'keypress', 'focusin', 'focusout', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick']) {
+			root.addEventListener(type, (e) => e.stopPropagation());
+			pins.addEventListener(type, (e) => e.stopPropagation());
+		}
 
 		// ── Messages from the server ────────────────────────────────────────
 		const read = (name) => { try { return JSON.parse(html.getAttribute(name)); } catch { return null; } };
@@ -562,13 +633,16 @@
 				if (name === 'data-annotate-live') { liveOn = html.getAttribute(name) === '1'; updateLive(); }
 				if (name === 'data-annotate-ack') {
 					html.removeAttribute(name);
-					ui.style.display = pinsHost.style.display = '';
+					sent();
 				}
 				// Claude's screenshots: keep pins and buttons out of the picture.
 				if (name === 'data-annotate-hidden') ui.style.visibility = pinsHost.style.visibility = 'hidden';
 				if (name === 'data-annotate-image') {
 					const img = read(name);
-					if (img?.id) { images.set(img.id, img.src); if (img.id === panelId) renderPanel(); }
+					if (img?.id && typeof img.src === 'string' && img.src.startsWith('data:image/')) {
+						images.set(img.id, img.src);
+						if (img.id === panelId) renderPanel();
+					}
 				}
 				if (name === 'data-annotate-toast') {
 					const t = read(name);
@@ -598,6 +672,11 @@
 
 		let resizeTimer;
 		addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(renderPins, 150); });
+		addEventListener('scroll', () => {
+			schedulePlace();
+			if (sel && sel.mode === 'area') show(box, selRect());
+		}, { capture: true, passive: true });
+		new ResizeObserver(schedulePlace).observe(document.body);
 
 		updateLive();
 		updateTrash();
@@ -606,6 +685,9 @@
 		let reopen = null;
 		try { reopen = sessionStorage.getItem('annotate-panel'); } catch { /* storage blocked */ }
 		if (reopen) { panelId = reopen; renderPins(); }
+		let wasActive = null;
+		try { wasActive = sessionStorage.getItem('annotate-active'); } catch { /* storage blocked */ }
+		if (wasActive) setActive(true);
 	}
 
 	if (document.documentElement && document.body) boot();

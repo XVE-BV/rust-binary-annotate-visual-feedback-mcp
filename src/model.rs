@@ -142,15 +142,15 @@ impl Annotation {
         }
     }
 
-    /// Whether `other` was being worked on by another agent while this one's
-    /// change was made, so this one's diff may contain their edits too.
+    /// Whether `other` was being worked on while this one's change was made, by
+    /// any agent, this one included: the window runs from the first pickup to
+    /// the last resolve, so a follow-up done after other pins spans their edits,
+    /// and this one's diff may contain them.
     pub fn worked_alongside(&self, other: &Annotation) -> bool {
         let (Some(start), Some(end)) = (self.claimed_at, self.done_at) else {
             return false;
         };
         other.id != self.id
-            && other.agent.is_some()
-            && other.agent != self.agent
             && other.claimed_at.is_some_and(|t| t < end)
             && other.done_at.is_none_or(|t| t > start)
     }
@@ -399,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn work_windows_of_different_agents_overlap() {
+    fn overlapping_work_windows_count_whoever_did_them() {
         let (mut mine, mut theirs) = (pin("a-1", "a", 0.0, ""), pin("a-2", "b", 0.0, ""));
         (mine.agent, mine.claimed_at, mine.done_at) = (Some("one".into()), Some(100), Some(200));
         (theirs.agent, theirs.claimed_at) = (Some("two".into()), Some(150));
@@ -407,12 +407,23 @@ mod tests {
             mine.worked_alongside(&theirs),
             "still busy while mine finished"
         );
+        // The bug this replaces: the same agent did a-2 between a-1's first
+        // pickup and a later resolve of a follow-up, so a-1's diff holds a-2.
+        theirs.agent = Some("one".into());
+        theirs.done_at = Some(160);
+        assert!(
+            mine.worked_alongside(&theirs),
+            "same agent, inside the window"
+        );
         theirs.done_at = Some(90);
         theirs.claimed_at = Some(50);
         assert!(!mine.worked_alongside(&theirs), "done before mine started");
-        theirs.agent = Some("one".into());
+        theirs.claimed_at = Some(250);
         theirs.done_at = None;
-        assert!(!mine.worked_alongside(&theirs), "same agent");
+        assert!(
+            !mine.worked_alongside(&theirs),
+            "started after mine was done"
+        );
     }
 
     #[test]

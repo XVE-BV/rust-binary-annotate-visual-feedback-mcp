@@ -36,7 +36,7 @@ Type `/annotate:annotate https://my-site.test` (plain `/annotate https://my-site
 | **✎ Annotate** (bottom right) or **Alt+A** | Start or stop annotating |
 | Drag | Select an area |
 | Click | Select one element |
-| Ctrl+click (repeat) | Step through the elements stacked under the cursor |
+| Ctrl+click (repeat; Cmd+click on macOS) | Step through the elements stacked under the cursor |
 | Alt+arrows, in the prompt box | Move the selection to the parent, a child or a sibling |
 | Ctrl+Enter or ➤ | Send to Claude |
 | 🗑 (twice) | Delete all annotations on this page |
@@ -48,7 +48,7 @@ Pin colours: blue is open, amber means Claude is working on it, purple means Cla
 
 Claude picks annotations up as you send them (`wait_for_annotation`), makes the change, checks it with a screenshot, and marks the pin done. A reply or an Undo from the panel goes back to Claude the same way, with the whole thread.
 
-Live reload: while the window is open, the server watches the project. A CSS change swaps the stylesheets in place; any other code change (PHP, Blade, Twig, JS, templates) reloads the page. It waits while you are typing a prompt or reply. Dependency folders, caches, uploads and Laravel's `storage/` are ignored.
+Live reload: while the window is open, the server watches the project. A change to a stylesheet the page loads with `<link>` swaps that stylesheet in place; any other change (PHP, Blade, Twig, JS, templates, inlined or `@import`ed CSS) reloads the page. It waits as long as you are typing a prompt or reply, and changes made meanwhile land in one update. Dependency folders, caches, uploads and Laravel's `storage/` are ignored.
 
 Undo: when Claude picks a pin up and when it marks it done, the server records the project's files as git trees (in a throwaway index; your staging area and history are untouched). On Undo, Claude gets the exact diff of its change to revert, and reverts database changes itself. Outside a git repository it reverts from its own notes.
 
@@ -59,10 +59,10 @@ Ping: `annotate wait` exits as soon as an annotation is open (new, a reply or an
 Several Claude Code sessions (or agents) can work through the same pins. Each session runs its own server on the project's `.annotate/` folder, and the folder keeps them apart:
 
 - **One agent per pin.** `wait_for_annotation` claims a pin for its session with an atomic `<id>.claim` file, so two agents never get the same one. The panel shows which agent has it.
-- **Replies go back to the same agent.** A reply or Undo returns to the session that made the change, since it knows what it did. Another session can read the pin but can't reply to it or resolve it.
-- **Stopped sessions hand over.** Every server touches `agents/<pid>` every 15 seconds. A pin whose session stopped (no touch for 60 seconds, or a clean exit) can be taken over, and the thread records the hand-over.
+- **Replies go back to the same session.** A reply or Undo returns to the session that made the change, since it knows what it did. Another session can read the pin but can't reply to it or resolve it. Agents inside one session share its pins.
+- **Stopped sessions hand over.** Every server touches `agents/<pid>` every 5 seconds. A pin whose session stopped can be taken over right away after a clean exit, or once its heartbeat has stayed the same while the observing server beat 4 times (about 20 seconds; time the machine spends asleep doesn't count). The thread records the hand-over.
 - **Related pins.** When an agent picks up a pin, it gets a list of pins that may overlap: the same element or area, the same source file, or files both changes touched. It can link them with `link_annotations` (conflicts, duplicates, depends on, related). Links show in both panels, and a pin with a conflict gets a red ring until the user decides.
-- **Undo with others around.** If another agent was changing files while this one worked, the undo diff may hold their edits too. Claude is told to revert its own lines by hand instead of reversing the diff.
+- **Undo with other work around.** If other pins were worked on while this one was open (by any agent, the same one included), the undo diff may hold that work too. Claude is told to revert its own lines by hand instead of reversing the diff.
 
 Only one session can own the browser window (the profile is shared). The other sessions work from the files; the window owner picks up their claims, replies and resolves every 1.5 seconds.
 
@@ -74,7 +74,7 @@ The window keeps its own browser profile, so you log in to a site's admin once.
 |---|---|
 | `open_page` | Opens a URL in the annotate window, launching it on first use |
 | `wait_for_annotation` | Waits for the next annotation, reply or Undo and returns it in full, marked in progress |
-| `list_annotations`, `get_annotation` | Lists, or reads one with its image |
+| `list_annotations`, `get_annotation` | Lists, or reads one with its image. Reading claims nothing; `wait_for_annotation` hands pins out |
 | `reply_annotation` | Posts in a pin's thread; as a question, the pin turns purple until the user answers |
 | `resolve_annotation` | Marks one done, with a note; the user then approves or asks for an Undo. Reports pins whose changes touched the same files |
 | `link_annotations` | Links two pins on both sides: conflicts, duplicates, depends_on, related (or none to unlink) |
@@ -100,8 +100,9 @@ To add one: a `skills/<name>/SKILL.md` whose frontmatter is exactly `name` and `
 
 ## Storage
 
-- Annotations: `<project>/.annotate/` (one JSON and one WebP per annotation, plus `<id>.claim` while an agent has one and `agents/` heartbeats). Claude Code starts the server in the project folder. Add `.annotate/` to `.gitignore`. Set `ANNOTATE_DIR` to put them elsewhere.
-- Browser profile with your logins: `%LOCALAPPDATA%\xve-annotate\profile` on Windows, the matching local data folder on macOS and Linux. Shared by all projects.
+- Annotations: `<project>/.annotate/` (one JSON and one WebP per annotation, plus `<id>.claim` while an agent has one, `agents/` heartbeats and each server's snapshot index). The folder carries its own `.gitignore`. Claude Code starts the server in the project folder. Set `ANNOTATE_DIR` to put them elsewhere.
+- Browser profile with your logins: `%LOCALAPPDATA%\xve-annotate\profile` on Windows, the matching local data folder on macOS and Linux. Shared by all projects. Set `ANNOTATE_PROFILE` to use another one, for example per client.
+- If an annotate server is killed (a `/mcp` reconnect does that), its window stays open; the next `open_page` takes it over.
 
 ## Source hints
 

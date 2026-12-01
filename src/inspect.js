@@ -18,8 +18,9 @@
 	return {
 		matches: document.querySelectorAll(selector).length,
 		rect: { x: b.left + scrollX, y: b.top + scrollY, width: b.width, height: b.height },
-		html: el.outerHTML.slice(0, 3000),
-		text: (el.innerText || '').trim().slice(0, 500),
+		// toWellFormed: half an emoji at the cut would make the reply unparsable.
+		html: el.outerHTML.slice(0, 3000).toWellFormed(),
+		text: (el.innerText || '').trim().slice(0, 500).toWellFormed(),
 		styles: Object.fromEntries(props.map((p) => [p, cs.getPropertyValue(p)])),
 		source: { chain, page },
 	};

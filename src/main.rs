@@ -19,7 +19,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -33,10 +33,11 @@ use chromiumoxide::{
         network::SetCookieParams,
         page::{
             AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat, EventLoadEventFired,
-            Viewport,
+            EventNavigatedWithinDocument, Viewport,
         },
     },
     cdp::js_protocol::runtime::{AddBindingParams, EventBindingCalled},
+    handler::Handler,
     page::ScreenshotParams,
 };
 use futures::StreamExt;
@@ -66,12 +67,15 @@ const WORLD: &str = "annotate";
 const BINDING: &str = "__annotate";
 /// Sent to the opened site so it can add source hints (see the WordPress mu-plugin).
 const COOKIE: &str = "annotate";
-/// Re-requests every stylesheet, so CSS changes show without a reload.
-const CSS_SWAP_JS: &str = "(() => { const v = Date.now(); for (const l of document.querySelectorAll('link[rel=\"stylesheet\"]')) { const u = new URL(l.href); u.searchParams.set('annotate-v', v); l.href = u.href; } })()";
+/// Re-requests the stylesheets whose file name is in `names` and returns the
+/// names it found, so CSS changes show without a reload.
+const CSS_SWAP_JS: &str = "(names) => { const v = Date.now(), found = []; for (const l of document.querySelectorAll('link[rel=\"stylesheet\"]')) { const u = new URL(l.href, location.href); const name = decodeURIComponent(u.pathname.split('/').pop()); if (!names.includes(name)) continue; u.searchParams.set('annotate-v', v); l.href = u.href; found.push(name); } return found; }";
 
 struct Session {
-    _browser: Browser,
+    browser: Browser,
     page: Page,
+    /// Which launch this is: tasks of an older window stop when it changes.
+    generation: u64,
     /// Dropping it stops live reload.
     _watcher: Option<notify::RecommendedWatcher>,
 }
@@ -90,6 +94,8 @@ struct Annotate {
     arrived: Arc<Notify>,
     /// Live reload on code changes (the ⟳ button / live_reload tool).
     live: Arc<AtomicBool>,
+    /// Counts browser launches, see Session::generation.
+    launches: Arc<AtomicU64>,
     /// This server process: claims belong to a session.
     process: u32,
     /// Name on this session's claims, unless the agent gives its own.
@@ -236,10 +242,21 @@ impl Annotate {
             None => root.join(".annotate"),
         };
         std::fs::create_dir_all(&store)?;
-        let profile = dirs::data_local_dir()
-            .ok_or_else(|| anyhow::anyhow!("no local data dir"))?
-            .join("xve-annotate")
-            .join("profile");
+        // Annotations, claims, heartbeats and the snapshot index are this
+        // tool's own state: keep them out of git status and out of snapshots.
+        let ignore = store.join(".gitignore");
+        if !ignore.exists() {
+            std::fs::write(&ignore, "*\n")?;
+        }
+        // ANNOTATE_PROFILE: a separate browser profile, e.g. per client, or a
+        // throwaway one for tests.
+        let profile = match std::env::var_os("ANNOTATE_PROFILE") {
+            Some(dir) => PathBuf::from(dir),
+            None => dirs::data_local_dir()
+                .ok_or_else(|| anyhow::anyhow!("no local data dir"))?
+                .join("xve-annotate")
+                .join("profile"),
+        };
         let process = std::process::id();
         Ok(Self {
             session: Arc::new(Mutex::new(None)),
@@ -248,6 +265,7 @@ impl Annotate {
             profile,
             arrived: Arc::new(Notify::new()),
             live: Arc::new(AtomicBool::new(true)),
+            launches: Arc::new(AtomicU64::new(0)),
             process,
             agent: format!("agent-{process}"),
         })
@@ -299,7 +317,8 @@ impl Annotate {
     /// Git tree of the project as it is now (see snapshot.rs).
     async fn snapshot(&self) -> Option<String> {
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || snapshot::tree(&root))
+        let index = store::index_path(&self.store);
+        tokio::task::spawn_blocking(move || snapshot::tree(&root, &index))
             .await
             .ok()
             .flatten()
@@ -330,17 +349,31 @@ impl Annotate {
     /// Full annotation as text, plus its image. A user reply or Undo is called
     /// out first, and annotations that may overlap or contradict it are listed.
     fn content(&self, a: &Annotation) -> Result<Vec<ContentBlock>, ErrorData> {
+        self.content_as(a, a)
+    }
+
+    /// `seen` is the annotation as it was before a pickup, which decides the
+    /// leading note (a reply or Undo is only one while the status is "open");
+    /// `a` is what is stored now and is what the JSON shows.
+    fn content_as(
+        &self,
+        seen: &Annotation,
+        a: &Annotation,
+    ) -> Result<Vec<ContentBlock>, ErrorData> {
         let all = self.all();
         let mut content = Vec::new();
-        if a.undo_requested() {
+        if seen.undo_requested() {
             let alongside: Vec<&str> = all
                 .iter()
                 .filter(|o| a.worked_alongside(o))
                 .map(|o| o.id.as_str())
                 .collect();
             let how = match (&a.baseline, &a.after) {
+                // Equal trees: the change was outside what git sees from here (a
+                // nested repository, a submodule, an ignored path, the database).
+                (Some(before), Some(after)) if before == after => " The project's git trees before and after your change are the same, so the change was outside what git tracks here (a nested repository, an ignored path, the database). Revert it from your note in messages. Then call resolve_annotation again.".to_string(),
                 (Some(before), Some(after)) if !alongside.is_empty() => format!(
-                    " Other agents were changing the project at the same time ({}), so `git diff {before} {after}` may contain their work too: don't reverse it as a whole. Go through it per file and revert only your own lines by hand. Undo any database changes you made too. Then call resolve_annotation again.",
+                    " Other pins were being worked on in the same time window ({}), so `git diff {before} {after}` may contain that work too: don't reverse it as a whole. Go through it per file and revert only this pin's lines by hand. Undo any database changes you made too. Then call resolve_annotation again.",
                     alongside.join(", ")
                 ),
                 (Some(before), Some(after)) => format!(
@@ -352,8 +385,8 @@ impl Annotate {
                 "Undo requested on {}: the user wants your change reverted.{how}",
                 a.id
             )));
-        } else if a.is_follow_up() {
-            let reply = a
+        } else if seen.is_follow_up() {
+            let reply = seen
                 .messages
                 .last()
                 .map(|m| m.text.as_str())
@@ -455,6 +488,7 @@ impl Annotate {
                     "selector": a.selector, "x": a.rect.x + a.scroll_x, "y": a.rect.y + a.scroll_y,
                     "width": a.rect.width, "height": a.rect.height, "messages": a.messages,
                     "where": where_from(&a.source), "agent": a.agent, "links": links,
+                    "image": a.image.is_some(),
                 })
             })
             .collect();
@@ -497,7 +531,6 @@ impl Annotate {
             _ => return Ok(None),
         };
         let a = self.load(id)?;
-        let mut content = self.content(&a)?;
         // The project before this change, for an undo. Kept from the first
         // pickup: follow-ups and undos compare against the original.
         let baseline = match a.baseline {
@@ -530,9 +563,10 @@ impl Annotate {
                 true
             })
             .await?;
-        if moved.is_none() {
+        let Some(taken) = moved else {
             return Ok(None);
-        }
+        };
+        let mut content = self.content_as(&a, &taken)?;
         if let Some(old) = took_over {
             content.insert(0, ContentBlock::text(format!(
                 "Taken over from {old}, whose session stopped. Check the thread and the project for work it may have left half done."
@@ -579,7 +613,15 @@ impl Annotate {
     async fn page(&self) -> Result<Page, ErrorData> {
         let mut guard = self.session.lock().await;
         if let Some(s) = guard.as_ref() {
-            return Ok(s.page.clone());
+            // A window the user closed (or a browser that died) is noticed here,
+            // so open_page launches a new one instead of failing on a dead connection.
+            let alive = tokio::time::timeout(Duration::from_secs(3), s.page.evaluate("1")).await;
+            if alive.is_ok_and(|r| r.is_ok()) {
+                return Ok(s.page.clone());
+            }
+            if let Some(mut dead) = guard.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(3), dead.browser.close()).await;
+            }
         }
         let exe = browser_executable().ok_or_else(|| internal("Chrome or Edge not found"))?;
         let config = BrowserConfig::builder()
@@ -591,10 +633,35 @@ impl Annotate {
             .user_data_dir(&self.profile)
             .build()
             .map_err(internal)?;
-        let (browser, mut handler) = Browser::launch(config).await.map_err(internal)?;
-        tokio::spawn(async move { while handler.next().await.is_some() {} });
+        let (browser, mut handler) = match Browser::launch(config).await {
+            Ok(launched) => launched,
+            // The profile is in use, usually by the window of an annotate server
+            // that was killed (a /mcp reconnect does that): take that window over.
+            Err(launch) => self.running_browser().await.ok_or_else(|| {
+                internal(format!(
+                    "{launch}. If a Chrome or Edge window from an earlier annotate session is still open, close it and call open_page again."
+                ))
+            })?,
+        };
+        let generation = self.launches.fetch_add(1, Ordering::Relaxed) + 1;
+        let session = self.session.clone();
+        tokio::spawn(async move {
+            while handler.next().await.is_some() {}
+            // The browser is gone (window closed, process ended): forget it, so
+            // the next open_page launches a new one and this window's tasks stop.
+            let mut current = session.lock().await;
+            if current.as_ref().is_some_and(|s| s.generation == generation) {
+                *current = None;
+            }
+        });
 
+        // Tabs that were already there: the first tab of a new window, or the
+        // tabs of a taken-over window, whose overlay talks to a dead server.
+        let stale_tabs = browser.pages().await.unwrap_or_default();
         let page = browser.new_page("about:blank").await.map_err(internal)?;
+        for tab in stale_tabs {
+            let _ = tab.close().await;
+        }
         page.execute(
             AddBindingParams::builder()
                 .name(BINDING)
@@ -640,6 +707,18 @@ impl Annotate {
                 this.push_state(&p).await;
             }
         });
+        // A single-page app changing route (history.pushState, #fragment): same
+        // document, other page, so its own pins. The trash then clears the right ones.
+        let mut routes = page
+            .event_listener::<EventNavigatedWithinDocument>()
+            .await
+            .map_err(internal)?;
+        let (this, p) = (self.clone(), page.clone());
+        tokio::spawn(async move {
+            while routes.next().await.is_some() {
+                this.push_state(&p).await;
+            }
+        });
 
         // Other sessions claim, answer and resolve pins in the same folder: show it.
         let (this, p) = (self.clone(), page.clone());
@@ -647,6 +726,9 @@ impl Annotate {
             let mut seen = store::fingerprint(&this.store);
             loop {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
+                if !this.is_current(generation).await {
+                    break;
+                }
                 let now = store::fingerprint(&this.store);
                 if now != seen {
                     seen = now;
@@ -660,7 +742,18 @@ impl Annotate {
             Ok((watcher, mut batches)) => {
                 let (this, p) = (self.clone(), page.clone());
                 tokio::spawn(async move {
-                    while let Some(changed) = batches.recv().await {
+                    while let Some(mut changed) = batches.recv().await {
+                        if !this.live.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        // As long as the user is typing; stops when the window is gone.
+                        if !this.wait_until_idle(&p, generation).await {
+                            break;
+                        }
+                        // What changed in the meantime goes into the same update.
+                        while let Ok(more) = batches.try_recv() {
+                            changed.extend(more);
+                        }
                         this.on_files_changed(&p, changed).await;
                     }
                 });
@@ -668,25 +761,59 @@ impl Annotate {
             }
             Err(e) => {
                 eprintln!("annotate: live reload unavailable: {e}");
+                // Say so in status and in the ⟳ button instead of claiming it's on.
+                self.live.store(false, Ordering::Relaxed);
                 None
             }
         };
 
         *guard = Some(Session {
-            _browser: browser,
+            browser,
             page: page.clone(),
+            generation,
             _watcher: watcher,
         });
         Ok(page)
     }
 
-    /// Code changed: swap stylesheets for CSS-only changes, reload otherwise.
-    /// Waits while the user is typing a prompt or reply, so nothing is lost.
-    async fn on_files_changed(&self, page: &Page, changed: Vec<PathBuf>) {
-        if !self.live.load(Ordering::Relaxed) {
-            return;
+    /// Whether the window of `generation` is still the open one.
+    async fn is_current(&self, generation: u64) -> bool {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|s| s.generation == generation)
+    }
+
+    /// The browser a killed annotate server left running on this profile.
+    /// Chrome writes its DevTools port and path to `DevToolsActivePort`.
+    async fn running_browser(&self) -> Option<(Browser, Handler)> {
+        let file = tokio::fs::read_to_string(self.profile.join("DevToolsActivePort"))
+            .await
+            .ok()?;
+        let mut lines = file.lines();
+        let (port, path) = (lines.next()?.trim(), lines.next()?.trim());
+        Browser::connect(format!("ws://127.0.0.1:{port}{path}"))
+            .await
+            .ok()
+    }
+
+    /// On a clean exit (Claude Code closed the session): close the window too.
+    async fn close_browser(&self) {
+        if let Some(mut s) = self.session.lock().await.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), s.browser.close()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), s.browser.wait()).await;
         }
-        for _ in 0..240 {
+    }
+
+    /// Waits while the user is typing a prompt or reply, or the overlay is
+    /// sending one, however long that takes. False when the window is gone.
+    async fn wait_until_idle(&self, page: &Page, generation: u64) -> bool {
+        loop {
+            if !self.is_current(generation).await {
+                return false;
+            }
+            // An error means the page is between documents: nothing to lose.
             let busy = page
                 .evaluate("document.documentElement.hasAttribute('data-annotate-busy')")
                 .await
@@ -694,28 +821,41 @@ impl Annotate {
                 .and_then(|r| r.into_value::<bool>().ok())
                 .unwrap_or(false);
             if !busy {
-                break;
+                return true;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        let mut names: Vec<String> = changed
+    }
+
+    /// Code changed: swap the changed stylesheets in place when every changed
+    /// file is CSS loaded with a <link>; reload otherwise (PHP, templates, JS,
+    /// CSS that is inlined or @imported).
+    async fn on_files_changed(&self, page: &Page, mut changed: Vec<PathBuf>) {
+        changed.sort();
+        changed.dedup();
+        let names: Vec<String> = changed
             .iter()
             .filter_map(|p| p.file_name()?.to_str().map(str::to_owned))
             .collect();
-        names.dedup();
-        let more = names.len().saturating_sub(3);
-        names.truncate(3);
-        let label = if more > 0 {
-            format!("{} and {more} more", names.join(", "))
-        } else {
-            names.join(", ")
-        };
-        if changed.iter().all(|p| watch::is_css(p)) {
-            let _ = page.evaluate(CSS_SWAP_JS).await;
-        } else if let Err(e) = page.reload().await {
+        let mut swapped = false;
+        if changed.iter().all(|p| watch::is_css(p))
+            && let Ok(list) = serde_json::to_string(&names)
+            && let Ok(found) = page.evaluate(format!("({CSS_SWAP_JS})({list})")).await
+        {
+            let found: Vec<String> = found.into_value().unwrap_or_default();
+            swapped = names.iter().all(|n| found.contains(n));
+        }
+        if !swapped && let Err(e) = page.reload().await {
             eprintln!("annotate: reload failed: {e}");
             return;
         }
+        let more = names.len().saturating_sub(3);
+        let shown = names[..names.len().min(3)].join(", ");
+        let label = if more > 0 {
+            format!("{shown} and {more} more")
+        } else {
+            shown
+        };
         Self::toast(page, &format!("Updated: {label}")).await;
     }
 
@@ -790,29 +930,19 @@ impl Annotate {
         Ok(())
     }
 
+    /// A new annotation from the overlay. It is saved even when the screenshot
+    /// fails, and the overlay always gets its ack, so a typed prompt is never lost.
     async fn capture(&self, page: &Page, raw: &str) -> anyhow::Result<()> {
         let p: Payload = serde_json::from_str(raw)?;
         let id = format!("a-{}", now_millis());
-        // Clip is in document coordinates: viewport rect plus scroll offset.
-        let clip = Viewport {
-            x: (p.rect.x + p.scroll_x).max(0.0),
-            y: (p.rect.y + p.scroll_y).max(0.0),
-            width: p.rect.width.max(1.0),
-            height: p.rect.height.max(1.0),
-            scale: 1.0,
+        let image = match self.capture_image(page, &p, &id).await {
+            Ok(name) => Some(name),
+            Err(e) => {
+                eprintln!("annotate: no screenshot for {id}: {e}");
+                None
+            }
         };
-        let bytes = page
-            .screenshot(
-                ScreenshotParams::builder()
-                    .format(CaptureScreenshotFormat::Webp)
-                    .quality(80)
-                    .clip(clip)
-                    .build(),
-            )
-            .await?;
-        let image = format!("{id}.webp");
-        tokio::fs::write(self.store.join(&image), &bytes).await?;
-
+        let client_ref = p.client_ref.clone();
         let a = Annotation {
             id: id.clone(),
             created: now_millis(),
@@ -832,7 +962,7 @@ impl Annotate {
             text: p.text,
             source: p.source,
             styles: p.styles,
-            image: Some(image),
+            image,
             resolution: None,
             messages: Vec::new(),
             baseline: None,
@@ -843,14 +973,46 @@ impl Annotate {
             files: Vec::new(),
             links: Vec::new(),
         };
-        self.save(&a).map_err(|e| anyhow::anyhow!(e.message))?;
+        let saved = self.save(&a);
+        if let Err(e) = &saved {
+            Self::toast(page, &format!("Not saved: {}", e.message)).await;
+        }
         self.push_state(page).await;
         // The overlay hid itself for the screenshot; this tells it to come back.
-        Self::signal(page, "ack", Some(&p.client_ref))
+        Self::signal(page, "ack", Some(&client_ref))
             .await
             .map_err(|e| anyhow::anyhow!(e.message))?;
+        saved.map_err(|e| anyhow::anyhow!(e.message))?;
         self.arrived.notify_waiters();
         Ok(())
+    }
+
+    /// The selected area as WebP, scaled down when it would pass WebP's
+    /// 16383 px limit (a tall wrapper at a high pixel ratio).
+    async fn capture_image(&self, page: &Page, p: &Payload, id: &str) -> anyhow::Result<String> {
+        const MAX_PX: f64 = 16_000.0;
+        let (width, height) = (p.rect.width.max(1.0), p.rect.height.max(1.0));
+        let largest = width.max(height) * p.device_pixel_ratio.max(1.0);
+        // Clip is in document coordinates: viewport rect plus scroll offset.
+        let clip = Viewport {
+            x: (p.rect.x + p.scroll_x).max(0.0),
+            y: (p.rect.y + p.scroll_y).max(0.0),
+            width,
+            height,
+            scale: (MAX_PX / largest).min(1.0),
+        };
+        let bytes = page
+            .screenshot(
+                ScreenshotParams::builder()
+                    .format(CaptureScreenshotFormat::Webp)
+                    .quality(80)
+                    .clip(clip)
+                    .build(),
+            )
+            .await?;
+        let image = format!("{id}.webp");
+        tokio::fs::write(self.store.join(&image), &bytes).await?;
+        Ok(image)
     }
 }
 
@@ -864,17 +1026,20 @@ impl Annotate {
         Parameters(args): Parameters<OpenPageArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let page = self.page().await?;
-        // Lets the site add source hints for this window only (see data-annotate-* attributes).
-        page.execute(
-            SetCookieParams::builder()
-                .name(COOKIE)
-                .value("1")
-                .url(args.url.clone())
-                .build()
-                .map_err(internal)?,
-        )
-        .await
-        .map_err(internal)?;
+        // Lets the site add source hints for this window only (see
+        // data-annotate-* attributes). Cookies exist for http(s) only.
+        if args.url.starts_with("http://") || args.url.starts_with("https://") {
+            page.execute(
+                SetCookieParams::builder()
+                    .name(COOKIE)
+                    .value("1")
+                    .url(args.url.clone())
+                    .build()
+                    .map_err(internal)?,
+            )
+            .await
+            .map_err(internal)?;
+        }
         page.goto(&args.url).await.map_err(internal)?;
         Ok(text(format!(
             "Opened {} in the annotate window. Ask the user to annotate (Annotate button or Alt+A; drag an area or click an element, type the change, Ctrl+Enter), then call wait_for_annotation.",
@@ -940,22 +1105,15 @@ impl Annotate {
     }
 
     #[tool(
-        description = "Returns one annotation in full - prompt, conversation, page URL, rectangle, viewport, CSS selector, HTML and text of the selected element, source hints, computed styles, related annotations - plus a WebP image of the selected area as the user saw it. Claims an open one for your session; one another running agent has is returned read-only."
+        description = "Reads one annotation in full - prompt, conversation, page URL, rectangle, viewport, CSS selector, HTML and text of the selected element, source hints, computed styles, related annotations - plus a WebP image of the selected area as the user saw it. Read-only: it claims nothing and changes no status; wait_for_annotation hands pins out."
     )]
     async fn get_annotation(
         &self,
         Parameters(args): Parameters<IdArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let a = self.load(&args.id)?;
-        let owner = store::owner(&self.store, &a.id, self.process);
-        let abandoned = a.status == "doing" && matches!(owner, Owner::Stale(_));
-        if (a.status == "open" || abandoned)
-            && let Some(found) = self.take(&a.id, None).await?
-        {
-            return Ok(found);
-        }
         let mut content = self.content(&a)?;
-        if let Owner::Other(c) = owner {
+        if let Owner::Other(c) = store::owner(&self.store, &a.id, self.process) {
             content.insert(0, ContentBlock::text(format!(
                 "{} is {}'s, in another session that is still running: read it, but leave the change to that agent.",
                 a.id, c.agent
@@ -994,7 +1152,7 @@ impl Annotate {
     }
 
     #[tool(
-        description = "Marks an annotation as done after the change is made; its pin turns green and the note appears in its thread. The user then accepts it (approved) or presses Undo, which comes back through wait_for_annotation with how to revert. Reports other annotations whose changes touched the same files."
+        description = "Marks an annotation as done after the change is made; its pin turns green and the note appears in its thread. The user then accepts it (approved) or presses Undo, which comes back through wait_for_annotation with how to revert. Refused while a reply from the user is waiting on that pin. Reports other annotations whose changes touched the same files."
     )]
     async fn resolve_annotation(
         &self,
@@ -1014,8 +1172,13 @@ impl Annotate {
             _ => Vec::new(),
         };
         let agent = self.agent.clone();
-        let a = self
-            .update(&args.id, move |a| {
+        let done = self
+            .update_if(&args.id, move |a| {
+                // A reply that came in while the agent worked must not be
+                // buried under "done": the agent sees it first.
+                if a.is_follow_up() {
+                    return false;
+                }
                 a.status = "done".into();
                 a.after = after;
                 a.files = files;
@@ -1026,8 +1189,24 @@ impl Annotate {
                         .push(Message::new("claude", note.clone(), now_millis()));
                 }
                 a.resolution = args.note;
+                true
             })
             .await?;
+        let Some(a) = done else {
+            let a = self.load(&args.id)?;
+            let reply = a
+                .messages
+                .last()
+                .map(|m| m.text.as_str())
+                .unwrap_or_default();
+            return Err(ErrorData::invalid_request(
+                format!(
+                    "{} is not marked done: the user replied while you worked: \"{reply}\". Call wait_for_annotation to pick it up as a follow-up, handle it, then resolve.",
+                    a.id
+                ),
+                None,
+            ));
+        };
         self.push_current().await;
         let related = related_lines(&a, &self.all());
         Ok(text(if related.is_empty() {
@@ -1398,9 +1577,10 @@ async fn main() -> anyhow::Result<()> {
         return wait_cli(&args[2..]).await;
     }
     let annotate = Annotate::new()?;
+    let handle = annotate.clone();
     let store_dir = annotate.store.clone();
     // Tells other sessions this one is alive, so its claims stay its own.
-    store::prune_heartbeats(&store_dir);
+    store::prune_leftovers(&store_dir);
     let beat_dir = store_dir.clone();
     tokio::spawn(async move {
         loop {
@@ -1413,8 +1593,7 @@ async fn main() -> anyhow::Result<()> {
     let service = annotate.serve(stdio()).await?;
     service.waiting().await?;
     store::stop_beating(&store_dir);
-    // Give the browser handler a moment to close cleanly.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    handle.close_browser().await;
     Ok(())
 }
 
