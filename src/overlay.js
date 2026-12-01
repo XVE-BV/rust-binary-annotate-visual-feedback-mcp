@@ -42,22 +42,28 @@
 			.hover { border-style: solid; border-width: 1px; }
 			.badge { position: fixed; display: none; z-index: 4; background: #1d2327; color: #fff; font-size: 12px; padding: 2px 7px; border-radius: 3px; }
 
-			/* Dock: above the drawing layer, or the layer would swallow its clicks. */
-			.dock { position: fixed; z-index: 2; right: 18px; bottom: 18px; display: flex; pointer-events: auto;
-				border-radius: 20px; box-shadow: 0 2px 10px rgba(0,0,0,.25); }
-			.dock button { border: 0; background: ${ACCENT}; color: #fff; cursor: pointer; height: 38px;
-				border-left: 1px solid rgba(255,255,255,.35); display: grid; place-items: center; }
-			.dock button:first-child { border-left: 0; border-radius: 20px 0 0 20px; padding: 0 16px; }
-			.dock button:last-of-type { border-radius: 0 20px 20px 0; }
-			.dock .fab.on { background: #d63638; }
+			/* Dock: a dark pill sunk half below the bottom edge, rising on hover, focus,
+			   while annotating or with the trash armed (the kimai tracker's mobile menu).
+			   Above the drawing layer, or the layer would swallow its clicks. */
+			.dock { position: fixed; z-index: 2; right: 18px; bottom: 0; display: flex; pointer-events: auto;
+				border: 1px solid rgba(255,255,255,.12); border-radius: 999px; background: #272727; color: #fff;
+				box-shadow: 0 8px 24px rgba(0,0,0,.5); transform: translateY(64%);
+				transition: transform .15s ease, box-shadow .15s ease; }
+			.dock:hover, .dock:focus-within, .dock.up { transform: translateY(-10px); box-shadow: 0 14px 32px rgba(0,0,0,.5); }
+			.dock button { border: 0; background: transparent; color: inherit; cursor: pointer; height: 38px; font: 500 14px/1 system-ui, sans-serif;
+				border-left: 1px solid rgba(255,255,255,.12); display: grid; place-items: center; }
+			.dock button:hover:not(:disabled) { background: rgba(255,255,255,.06); }
+			.dock button:first-child { border-left: 0; border-radius: 999px 0 0 999px; padding: 0 16px; }
+			.dock button:last-of-type { border-radius: 0 999px 999px 0; }
+			.dock .fab.on, .dock .trash.armed { color: #ff6b6b; }
 			.dock .icon { width: 42px; }
 			.dock .icon svg { width: 17px; height: 17px; fill: currentColor; }
-			.dock .live.off { opacity: .55; }
-			.dock .trash:disabled { cursor: default; opacity: .55; }
-			.dock .trash.armed { background: #d63638; }
-			.tip { position: absolute; right: 0; bottom: calc(100% + 10px); display: none; white-space: nowrap; background: #1d2327;
-				color: #fff; font-size: 12px; padding: 5px 9px; border-radius: 4px; }
-			.tip::after { content: ''; position: absolute; right: 15px; top: 100%; border: 6px solid transparent; border-top-color: #1d2327; }
+			.dock .live.off { color: rgba(255,255,255,.5); }
+			.dock .trash:disabled { cursor: default; color: rgba(255,255,255,.5); }
+			.tip { position: absolute; right: 0; bottom: calc(100% + 10px); display: none; white-space: nowrap; background: #272727;
+				border: 1px solid rgba(255,255,255,.12); color: #fff; font-size: 12px; padding: 5px 9px; border-radius: 6px;
+				box-shadow: 0 8px 24px rgba(0,0,0,.5); }
+			.tip::after { content: ''; position: absolute; right: 15px; top: 100%; border: 6px solid transparent; border-top-color: #272727; }
 			.tip.show { display: block; }
 			.toast { position: fixed; right: 18px; bottom: 66px; z-index: 2; display: none; background: #1d2327; color: #fff;
 				font-size: 12px; padding: 6px 10px; border-radius: 4px; box-shadow: 0 2px 8px rgba(0,0,0,.25); }
@@ -83,9 +89,13 @@
 			@keyframes pulse { 50% { box-shadow: 0 0 0 10px rgba(214,54,56,.1); } }
 
 			/* Side panel: one annotation at a time, slides in from the right. */
+			/* Sway in (the kimai tracker's offside panel, after osmo.supply): pivot on the
+			   bottom centre and rotate while sliding, like a door swinging open. */
 			.panel { position: fixed; top: 0; right: 0; z-index: 5; width: min(420px, 100%); height: 100%; padding: 14px;
-				pointer-events: none; transform: translateX(105%); transition: transform .5s cubic-bezier(.625,.05,0,1); }
-			.panel.open { transform: translateX(0); }
+				pointer-events: none; transform-origin: 50% 100%; transform: rotate(6deg) translate(105%);
+				transition: transform .75s cubic-bezier(.625,.05,0,1); }
+			.panel.open { transform: rotate(0deg) translate(0%); }
+			@media (prefers-reduced-motion: reduce) { .panel { transform: translate(105%); transition-duration: .2s; } }
 			.tile { pointer-events: auto; height: 100%; display: flex; flex-direction: column; overflow: hidden;
 				background: #fff; color: #1d2327; border-radius: 16px; box-shadow: 0 10px 40px rgba(0,0,0,.28); }
 			.head { display: flex; align-items: center; gap: 8px; padding: 12px 14px; border-bottom: 1px solid #f0f0f1; }
@@ -159,7 +169,7 @@
 
 		const $ = (s) => root.querySelector(s);
 		const layer = $('.layer'), box = $('.box'), hover = $('.hover'), badge = $('.badge');
-		const fab = $('.fab'), live = $('.live'), trash = $('.trash'), tip = $('.tip'), toast = $('.toast');
+		const fab = $('.fab'), live = $('.live'), trash = $('.trash'), tip = $('.tip'), toast = $('.toast'), dock = $('.dock');
 		const pop = $('.pop'), target = $('.target'), text = $('.pop textarea');
 		const panel = $('.panel'), body = $('.body'), replyText = $('.reply textarea');
 		let active = false, start = null, sel = null, cycle = null;
@@ -190,6 +200,7 @@
 		function setActive(on) {
 			active = on;
 			fab.classList.toggle('on', on);
+			dock.classList.toggle('up', on);
 			fab.textContent = on ? '✕ Stop annotating' : '✎ Annotate';
 			layer.style.display = on ? 'block' : 'none';
 			if (!on) { hover.style.display = box.style.display = pop.style.display = badge.style.display = 'none'; sel = cycle = null; updateBusy(); }
@@ -480,6 +491,7 @@
 			clearTimeout(armed);
 			armed = null;
 			trash.classList.remove('armed');
+			dock.classList.toggle('up', active);
 			tip.classList.remove('show');
 		}
 		for (const button of [fab, live, trash]) {
@@ -493,6 +505,7 @@
 			if (!pinList.length) return;
 			if (!armed) {
 				trash.classList.add('armed');
+				dock.classList.add('up');
 				tip.textContent = `Click again to delete ${plural(pinList.length)}`;
 				tip.classList.add('show');
 				armed = setTimeout(disarm, 4000);
