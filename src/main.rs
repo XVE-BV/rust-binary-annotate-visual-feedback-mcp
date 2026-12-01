@@ -19,7 +19,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -37,6 +37,7 @@ use chromiumoxide::{
         },
     },
     cdp::js_protocol::runtime::{AddBindingParams, EventBindingCalled},
+    handler::Handler,
     page::ScreenshotParams,
 };
 use futures::StreamExt;
@@ -70,8 +71,10 @@ const COOKIE: &str = "annotate";
 const CSS_SWAP_JS: &str = "(() => { const v = Date.now(); for (const l of document.querySelectorAll('link[rel=\"stylesheet\"]')) { const u = new URL(l.href); u.searchParams.set('annotate-v', v); l.href = u.href; } })()";
 
 struct Session {
-    _browser: Browser,
+    browser: Browser,
     page: Page,
+    /// Which launch this is: tasks of an older window stop when it changes.
+    generation: u64,
     /// Dropping it stops live reload.
     _watcher: Option<notify::RecommendedWatcher>,
 }
@@ -90,6 +93,8 @@ struct Annotate {
     arrived: Arc<Notify>,
     /// Live reload on code changes (the ⟳ button / live_reload tool).
     live: Arc<AtomicBool>,
+    /// Counts browser launches, see Session::generation.
+    launches: Arc<AtomicU64>,
     /// This server process: claims belong to a session.
     process: u32,
     /// Name on this session's claims, unless the agent gives its own.
@@ -236,10 +241,15 @@ impl Annotate {
             None => root.join(".annotate"),
         };
         std::fs::create_dir_all(&store)?;
-        let profile = dirs::data_local_dir()
-            .ok_or_else(|| anyhow::anyhow!("no local data dir"))?
-            .join("xve-annotate")
-            .join("profile");
+        // ANNOTATE_PROFILE: a separate browser profile, e.g. per client, or a
+        // throwaway one for tests.
+        let profile = match std::env::var_os("ANNOTATE_PROFILE") {
+            Some(dir) => PathBuf::from(dir),
+            None => dirs::data_local_dir()
+                .ok_or_else(|| anyhow::anyhow!("no local data dir"))?
+                .join("xve-annotate")
+                .join("profile"),
+        };
         let process = std::process::id();
         Ok(Self {
             session: Arc::new(Mutex::new(None)),
@@ -248,6 +258,7 @@ impl Annotate {
             profile,
             arrived: Arc::new(Notify::new()),
             live: Arc::new(AtomicBool::new(true)),
+            launches: Arc::new(AtomicU64::new(0)),
             process,
             agent: format!("agent-{process}"),
         })
@@ -594,7 +605,15 @@ impl Annotate {
     async fn page(&self) -> Result<Page, ErrorData> {
         let mut guard = self.session.lock().await;
         if let Some(s) = guard.as_ref() {
-            return Ok(s.page.clone());
+            // A window the user closed (or a browser that died) is noticed here,
+            // so open_page launches a new one instead of failing on a dead connection.
+            let alive = tokio::time::timeout(Duration::from_secs(3), s.page.evaluate("1")).await;
+            if alive.is_ok_and(|r| r.is_ok()) {
+                return Ok(s.page.clone());
+            }
+            if let Some(mut dead) = guard.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(3), dead.browser.close()).await;
+            }
         }
         let exe = browser_executable().ok_or_else(|| internal("Chrome or Edge not found"))?;
         let config = BrowserConfig::builder()
@@ -606,10 +625,35 @@ impl Annotate {
             .user_data_dir(&self.profile)
             .build()
             .map_err(internal)?;
-        let (browser, mut handler) = Browser::launch(config).await.map_err(internal)?;
-        tokio::spawn(async move { while handler.next().await.is_some() {} });
+        let (browser, mut handler) = match Browser::launch(config).await {
+            Ok(launched) => launched,
+            // The profile is in use, usually by the window of an annotate server
+            // that was killed (a /mcp reconnect does that): take that window over.
+            Err(launch) => self.running_browser().await.ok_or_else(|| {
+                internal(format!(
+                    "{launch}. If a Chrome or Edge window from an earlier annotate session is still open, close it and call open_page again."
+                ))
+            })?,
+        };
+        let generation = self.launches.fetch_add(1, Ordering::Relaxed) + 1;
+        let session = self.session.clone();
+        tokio::spawn(async move {
+            while handler.next().await.is_some() {}
+            // The browser is gone (window closed, process ended): forget it, so
+            // the next open_page launches a new one and this window's tasks stop.
+            let mut current = session.lock().await;
+            if current.as_ref().is_some_and(|s| s.generation == generation) {
+                *current = None;
+            }
+        });
 
+        // Tabs that were already there: the first tab of a new window, or the
+        // tabs of a taken-over window, whose overlay talks to a dead server.
+        let stale_tabs = browser.pages().await.unwrap_or_default();
         let page = browser.new_page("about:blank").await.map_err(internal)?;
+        for tab in stale_tabs {
+            let _ = tab.close().await;
+        }
         page.execute(
             AddBindingParams::builder()
                 .name(BINDING)
@@ -662,6 +706,9 @@ impl Annotate {
             let mut seen = store::fingerprint(&this.store);
             loop {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
+                if !this.is_current(generation).await {
+                    break;
+                }
                 let now = store::fingerprint(&this.store);
                 if now != seen {
                     seen = now;
@@ -688,11 +735,42 @@ impl Annotate {
         };
 
         *guard = Some(Session {
-            _browser: browser,
+            browser,
             page: page.clone(),
+            generation,
             _watcher: watcher,
         });
         Ok(page)
+    }
+
+    /// Whether the window of `generation` is still the open one.
+    async fn is_current(&self, generation: u64) -> bool {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|s| s.generation == generation)
+    }
+
+    /// The browser a killed annotate server left running on this profile.
+    /// Chrome writes its DevTools port and path to `DevToolsActivePort`.
+    async fn running_browser(&self) -> Option<(Browser, Handler)> {
+        let file = tokio::fs::read_to_string(self.profile.join("DevToolsActivePort"))
+            .await
+            .ok()?;
+        let mut lines = file.lines();
+        let (port, path) = (lines.next()?.trim(), lines.next()?.trim());
+        Browser::connect(format!("ws://127.0.0.1:{port}{path}"))
+            .await
+            .ok()
+    }
+
+    /// On a clean exit (Claude Code closed the session): close the window too.
+    async fn close_browser(&self) {
+        if let Some(mut s) = self.session.lock().await.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), s.browser.close()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), s.browser.wait()).await;
+        }
     }
 
     /// Code changed: swap stylesheets for CSS-only changes, reload otherwise.
@@ -901,17 +979,20 @@ impl Annotate {
         Parameters(args): Parameters<OpenPageArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let page = self.page().await?;
-        // Lets the site add source hints for this window only (see data-annotate-* attributes).
-        page.execute(
-            SetCookieParams::builder()
-                .name(COOKIE)
-                .value("1")
-                .url(args.url.clone())
-                .build()
-                .map_err(internal)?,
-        )
-        .await
-        .map_err(internal)?;
+        // Lets the site add source hints for this window only (see
+        // data-annotate-* attributes). Cookies exist for http(s) only.
+        if args.url.starts_with("http://") || args.url.starts_with("https://") {
+            page.execute(
+                SetCookieParams::builder()
+                    .name(COOKIE)
+                    .value("1")
+                    .url(args.url.clone())
+                    .build()
+                    .map_err(internal)?,
+            )
+            .await
+            .map_err(internal)?;
+        }
         page.goto(&args.url).await.map_err(internal)?;
         Ok(text(format!(
             "Opened {} in the annotate window. Ask the user to annotate (Annotate button or Alt+A; drag an area or click an element, type the change, Ctrl+Enter), then call wait_for_annotation.",
@@ -1449,6 +1530,7 @@ async fn main() -> anyhow::Result<()> {
         return wait_cli(&args[2..]).await;
     }
     let annotate = Annotate::new()?;
+    let handle = annotate.clone();
     let store_dir = annotate.store.clone();
     // Tells other sessions this one is alive, so its claims stay its own.
     store::prune_heartbeats(&store_dir);
@@ -1464,8 +1546,7 @@ async fn main() -> anyhow::Result<()> {
     let service = annotate.serve(stdio()).await?;
     service.waiting().await?;
     store::stop_beating(&store_dir);
-    // Give the browser handler a moment to close cleanly.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    handle.close_browser().await;
     Ok(())
 }
 
