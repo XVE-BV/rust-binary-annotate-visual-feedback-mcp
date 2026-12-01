@@ -4,14 +4,27 @@
 // Ctrl+click cycles through stacked elements; Alt+arrows adjust the pick.
 // Pins open a side panel with the screenshot, the request and the conversation.
 //
-// Talking to the server: window.__annotate(json) sends; the server answers by
-// setting data-annotate-* attributes on <html>, which a MutationObserver reads.
+// Talking to the server: window.__annotate(json) sends, a binding that exists
+// only in this isolated world; the server answers by calling
+// __annotateReceive(name, value), in this world too. Nothing goes through the
+// page's DOM, so the page's own scripts can't read the prompts, threads and
+// screenshots, or forge pins.
 (() => {
 	// Top frame only: a same-origin iframe (the Site Editor canvas, a preview)
 	// would get its own dock, and its annotations would carry the frame's URL
 	// and frame-relative coordinates.
 	if (window !== window.top || window.__annotateLoaded) return;
 	window.__annotateLoaded = true;
+	// Server state by name (pins, live, image, …). It can arrive before boot().
+	const state = {};
+	// Readable for checks over DevTools in this world; the page can't reach it.
+	Object.defineProperty(globalThis, '__annotateState', { get: () => ({ ...state }) });
+	let receive = null;
+	globalThis.__annotateReceive = (name, value) => {
+		if (value === null) delete state[name];
+		else state[name] = value;
+		receive?.(name, value);
+	};
 
 	const ACCENT = '#2271b1';
 	const STATUS = {
@@ -218,8 +231,8 @@
 		// to the server, so a reload never eats a prompt or a reply draft.
 		function updateBusy() {
 			const busy = !!sel || !!sending || (!!panelId && replyText.value.trim() !== '');
-			if (busy) html.setAttribute('data-annotate-busy', '1');
-			else html.removeAttribute('data-annotate-busy');
+			// Read by the server in this world, before it reloads the page.
+			globalThis.__annotateBusy = busy;
 		}
 
 		function label(el) {
@@ -425,9 +438,8 @@
 		function renderPins() {
 			// After a reload the overlay starts before the server sends the pins;
 			// "no pins yet" must not read as "this pin was deleted".
-			const raw = html.getAttribute('data-annotate-pins');
-			if (raw === null) return;
-			try { pinList = JSON.parse(raw); } catch { pinList = []; }
+			if (!Array.isArray(state.pins)) return;
+			pinList = state.pins;
 			placePins();
 			updateTrash();
 			panelForPins();
@@ -624,51 +636,36 @@
 		}
 
 		// ── Messages from the server ────────────────────────────────────────
-		const read = (name) => { try { return JSON.parse(html.getAttribute(name)); } catch { return null; } };
 		let toastTimer;
-		new MutationObserver((records) => {
-			for (const { attributeName: name } of records) {
-				if (!html.hasAttribute(name)) continue;
-				if (name === 'data-annotate-pins') renderPins();
-				if (name === 'data-annotate-live') { liveOn = html.getAttribute(name) === '1'; updateLive(); }
-				if (name === 'data-annotate-ack') {
-					html.removeAttribute(name);
-					sent();
-				}
-				// Claude's screenshots: keep pins and buttons out of the picture.
-				if (name === 'data-annotate-hidden') ui.style.visibility = pinsHost.style.visibility = 'hidden';
-				if (name === 'data-annotate-image') {
-					const img = read(name);
-					if (img?.id && typeof img.src === 'string' && img.src.startsWith('data:image/')) {
-						images.set(img.id, img.src);
-						if (img.id === panelId) renderPanel();
-					}
-				}
-				if (name === 'data-annotate-toast') {
-					const t = read(name);
-					if (t?.text) {
-						toast.textContent = t.text;
-						toast.style.display = 'block';
-						clearTimeout(toastTimer);
-						toastTimer = setTimeout(() => { toast.style.display = 'none'; }, 2500);
-					}
-				}
-				// Claude points at an element ("this one?").
-				if (name === 'data-annotate-highlight') {
-					const h = read(name);
-					const el = h && document.querySelector(h.selector);
-					const flash = $('.flash');
-					if (el) {
-						show(flash, rectOf(el));
-						flash.firstElementChild.textContent = h.message || 'Claude means this';
-						clearTimeout(flash.timer);
-						flash.timer = setTimeout(() => { flash.style.display = 'none'; }, 6000);
-					}
+		receive = (name, value) => {
+			if (name === 'pins') renderPins();
+			if (name === 'live') { liveOn = value === true; updateLive(); }
+			if (name === 'ack') sent();
+			// Claude's screenshots: keep pins and buttons out of the picture.
+			if (name === 'hidden') ui.style.visibility = pinsHost.style.visibility = value ? 'hidden' : '';
+			if (name === 'image' && value?.id && typeof value.src === 'string' && value.src.startsWith('data:image/')) {
+				images.set(value.id, value.src);
+				if (value.id === panelId) renderPanel();
+			}
+			if (name === 'toast' && value?.text) {
+				toast.textContent = value.text;
+				toast.style.display = 'block';
+				clearTimeout(toastTimer);
+				toastTimer = setTimeout(() => { toast.style.display = 'none'; }, 2500);
+			}
+			// Claude points at an element ("this one?").
+			if (name === 'highlight' && value?.selector) {
+				let el = null;
+				try { el = document.querySelector(value.selector); } catch { /* not a selector */ }
+				const flash = $('.flash');
+				if (el) {
+					show(flash, rectOf(el));
+					flash.firstElementChild.textContent = value.message || 'Claude means this';
+					clearTimeout(flash.timer);
+					flash.timer = setTimeout(() => { flash.style.display = 'none'; }, 6000);
 				}
 			}
-			if (!html.hasAttribute('data-annotate-hidden')) ui.style.visibility = pinsHost.style.visibility = '';
-		}).observe(html, { attributes: true, attributeFilter: ['data-annotate-pins', 'data-annotate-ack', 'data-annotate-hidden',
-			'data-annotate-highlight', 'data-annotate-live', 'data-annotate-image', 'data-annotate-toast'] });
+		};
 
 		let resizeTimer;
 		addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(renderPins, 150); });
@@ -678,6 +675,7 @@
 		}, { capture: true, passive: true });
 		new ResizeObserver(schedulePlace).observe(document.body);
 
+		if ('live' in state) liveOn = state.live === true;
 		updateLive();
 		updateTrash();
 		renderPins();

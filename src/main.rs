@@ -36,7 +36,10 @@ use chromiumoxide::{
             EventNavigatedWithinDocument, Viewport,
         },
     },
-    cdp::js_protocol::runtime::{AddBindingParams, EventBindingCalled},
+    cdp::js_protocol::runtime::{
+        AddBindingParams, EvaluateParams, EventBindingCalled, EventExecutionContextCreated,
+        EventExecutionContextsCleared, ExecutionContextId,
+    },
     handler::Handler,
     page::ScreenshotParams,
 };
@@ -96,6 +99,10 @@ struct Annotate {
     live: Arc<AtomicBool>,
     /// Counts browser launches, see Session::generation.
     launches: Arc<AtomicU64>,
+    /// The overlay's isolated world in the window's top frame: the server talks
+    /// to the overlay only there, so the page's own scripts can't read the
+    /// prompts, threads and screenshots, or forge pins.
+    overlay: Arc<Mutex<Option<ExecutionContextId>>>,
     /// This server process: claims belong to a session.
     process: u32,
     /// Name on this session's claims, unless the agent gives its own.
@@ -204,6 +211,12 @@ struct LiveArgs {
     on: Option<bool>,
 }
 
+/// Screenshot scale that keeps the longest side of the output under WebP's
+/// 16383 px limit (a tall element or page at a high pixel ratio).
+fn fit_scale(width: f64, height: f64, device_pixel_ratio: f64) -> f64 {
+    (16_000.0 / (width.max(height) * device_pixel_ratio.max(1.0))).min(1.0)
+}
+
 fn internal(e: impl std::fmt::Display) -> ErrorData {
     ErrorData::internal_error(e.to_string(), None)
 }
@@ -266,6 +279,7 @@ impl Annotate {
             arrived: Arc::new(Notify::new()),
             live: Arc::new(AtomicBool::new(true)),
             launches: Arc::new(AtomicU64::new(0)),
+            overlay: Arc::new(Mutex::new(None)),
             process,
             agent: format!("agent-{process}"),
         })
@@ -429,23 +443,56 @@ impl Annotate {
             })
     }
 
-    /// Sets (or with None removes) a data-annotate-* attribute on <html>; the overlay reacts to it.
-    async fn signal(page: &Page, name: &str, value: Option<&str>) -> Result<(), ErrorData> {
-        let js = match value {
-            Some(v) => format!(
-                "document.documentElement.setAttribute('data-annotate-{name}', {})",
-                serde_json::to_string(v).map_err(internal)?
-            ),
-            None => format!("document.documentElement.removeAttribute('data-annotate-{name}')"),
-        };
-        page.evaluate(js).await.map_err(internal)?;
+    /// Hands the overlay one piece of state (pins, live, ack, image, toast,
+    /// highlight, hidden; `Value::Null` clears it), in its own isolated world.
+    async fn signal(&self, page: &Page, name: &str, value: Value) -> Result<(), ErrorData> {
+        let ctx = self.overlay_context().await.ok_or_else(|| {
+            internal("the annotate overlay isn't on this page (an error page, a PDF?)")
+        })?;
+        Self::signal_in(ctx, page, name, value).await
+    }
+
+    async fn signal_in(
+        ctx: ExecutionContextId,
+        page: &Page,
+        name: &str,
+        value: Value,
+    ) -> Result<(), ErrorData> {
+        let js = format!(
+            "globalThis.__annotateReceive?.({}, {value})",
+            serde_json::to_string(name).map_err(internal)?
+        );
+        let call = EvaluateParams::builder()
+            .expression(js)
+            .context_id(ctx)
+            .build()
+            .map_err(internal)?;
+        page.execute(call).await.map_err(internal)?;
         Ok(())
     }
 
+    /// The overlay's context. Right after a load it can take a moment to
+    /// exist; a page without the overlay (error page, PDF) never has one, so
+    /// the wait is short.
+    async fn overlay_context(&self) -> Option<ExecutionContextId> {
+        for _ in 0..5 {
+            if let Some(ctx) = *self.overlay.lock().await {
+                return Some(ctx);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    }
+
     /// A short notice above the dock, e.g. "Updated: style.css".
-    async fn toast(page: &Page, message: &str) {
-        let value = json!({ "text": message, "at": now_millis() }).to_string();
-        let _ = Self::signal(page, "toast", Some(&value)).await;
+    async fn toast(&self, page: &Page, message: &str) {
+        let _ = self
+            .signal(
+                page,
+                "toast",
+                json!({ "text": message, "at": now_millis() }),
+            )
+            .await;
     }
 
     async fn inspect_on(page: &Page, selector: &str) -> Result<Option<Value>, ErrorData> {
@@ -492,18 +539,15 @@ impl Annotate {
                 })
             })
             .collect();
-        let Ok(attr) = serde_json::to_string(&pins) else {
+        // One lookup for both: on a page without the overlay this costs one short wait.
+        let Some(ctx) = self.overlay_context().await else {
             return;
         };
-        if let Err(e) = Self::signal(page, "pins", Some(&attr)).await {
+        if let Err(e) = Self::signal_in(ctx, page, "pins", Value::Array(pins)).await {
             eprintln!("annotate: pin update failed: {}", e.message);
         }
-        let live = if self.live.load(Ordering::Relaxed) {
-            "1"
-        } else {
-            "0"
-        };
-        let _ = Self::signal(page, "live", Some(live)).await;
+        let live = self.live.load(Ordering::Relaxed);
+        let _ = Self::signal_in(ctx, page, "live", json!(live)).await;
     }
 
     async fn push_current(&self) {
@@ -600,11 +644,20 @@ impl Annotate {
     }
 
     /// Screenshot with the overlay hidden, so pins don't end up in the picture.
-    async fn screenshot_clean(page: &Page, params: ScreenshotParams) -> Result<Vec<u8>, ErrorData> {
-        Self::signal(page, "hidden", Some("1")).await?;
-        tokio::time::sleep(Duration::from_millis(120)).await;
+    /// A page without the overlay is captured as it is.
+    async fn screenshot_clean(
+        &self,
+        page: &Page,
+        params: ScreenshotParams,
+    ) -> Result<Vec<u8>, ErrorData> {
+        let hidden = self.signal(page, "hidden", json!(true)).await.is_ok();
+        if hidden {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
         let shot = page.screenshot(params).await.map_err(internal);
-        Self::signal(page, "hidden", None).await?;
+        if hidden {
+            let _ = self.signal(page, "hidden", Value::Null).await;
+        }
         shot
     }
 
@@ -662,6 +715,39 @@ impl Annotate {
         for tab in stale_tabs {
             let _ = tab.close().await;
         }
+        // Follow the overlay's world in the top frame: a new one per document.
+        *self.overlay.lock().await = None;
+        let mut created = page
+            .event_listener::<EventExecutionContextCreated>()
+            .await
+            .map_err(internal)?;
+        let (overlay, p) = (self.overlay.clone(), page.clone());
+        tokio::spawn(async move {
+            while let Some(event) = created.next().await {
+                let context = &event.context;
+                let frame = context
+                    .aux_data
+                    .as_ref()
+                    .and_then(|aux| aux["frameId"].as_str().map(str::to_owned));
+                let top = p.mainframe().await.ok().flatten();
+                if context.name == WORLD
+                    && frame.is_some()
+                    && frame == top.map(|f| f.inner().clone())
+                {
+                    *overlay.lock().await = Some(context.id);
+                }
+            }
+        });
+        let mut cleared = page
+            .event_listener::<EventExecutionContextsCleared>()
+            .await
+            .map_err(internal)?;
+        let overlay = self.overlay.clone();
+        tokio::spawn(async move {
+            while cleared.next().await.is_some() {
+                *overlay.lock().await = None;
+            }
+        });
         page.execute(
             AddBindingParams::builder()
                 .name(BINDING)
@@ -814,12 +900,27 @@ impl Annotate {
                 return false;
             }
             // An error means the page is between documents: nothing to lose.
-            let busy = page
-                .evaluate("document.documentElement.hasAttribute('data-annotate-busy')")
-                .await
-                .ok()
-                .and_then(|r| r.into_value::<bool>().ok())
-                .unwrap_or(false);
+            // An error means the page is between documents: nothing to lose.
+            let ctx = *self.overlay.lock().await;
+            let busy = match ctx {
+                Some(ctx) => EvaluateParams::builder()
+                    .expression("globalThis.__annotateBusy === true")
+                    .context_id(ctx)
+                    .return_by_value(true)
+                    .build()
+                    .ok(),
+                None => None,
+            };
+            let busy = match busy {
+                Some(call) => page
+                    .execute(call)
+                    .await
+                    .ok()
+                    .and_then(|r| r.result.result.value.clone())
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                None => false,
+            };
             if !busy {
                 return true;
             }
@@ -856,7 +957,7 @@ impl Annotate {
         } else {
             shown
         };
-        Self::toast(page, &format!("Updated: {label}")).await;
+        self.toast(page, &format!("Updated: {label}")).await;
     }
 
     /// Messages from the overlay: a new annotation, a reply in a pin's thread,
@@ -878,7 +979,7 @@ impl Annotate {
                 if let Some(image) = &a.image {
                     let bytes = tokio::fs::read(self.store.join(image)).await?;
                     let value = json!({ "id": a.id, "src": format!("data:image/webp;base64,{}", B64.encode(bytes)) });
-                    Self::signal(page, "image", Some(&value.to_string()))
+                    self.signal(page, "image", value)
                         .await
                         .map_err(|e| anyhow::anyhow!(e.message))?;
                 }
@@ -975,11 +1076,11 @@ impl Annotate {
         };
         let saved = self.save(&a);
         if let Err(e) = &saved {
-            Self::toast(page, &format!("Not saved: {}", e.message)).await;
+            self.toast(page, &format!("Not saved: {}", e.message)).await;
         }
         self.push_state(page).await;
         // The overlay hid itself for the screenshot; this tells it to come back.
-        Self::signal(page, "ack", Some(&client_ref))
+        self.signal(page, "ack", json!(client_ref))
             .await
             .map_err(|e| anyhow::anyhow!(e.message))?;
         saved.map_err(|e| anyhow::anyhow!(e.message))?;
@@ -987,19 +1088,16 @@ impl Annotate {
         Ok(())
     }
 
-    /// The selected area as WebP, scaled down when it would pass WebP's
-    /// 16383 px limit (a tall wrapper at a high pixel ratio).
+    /// The selected area as WebP, scaled down when it would pass WebP's limit.
     async fn capture_image(&self, page: &Page, p: &Payload, id: &str) -> anyhow::Result<String> {
-        const MAX_PX: f64 = 16_000.0;
         let (width, height) = (p.rect.width.max(1.0), p.rect.height.max(1.0));
-        let largest = width.max(height) * p.device_pixel_ratio.max(1.0);
         // Clip is in document coordinates: viewport rect plus scroll offset.
         let clip = Viewport {
             x: (p.rect.x + p.scroll_x).max(0.0),
             y: (p.rect.y + p.scroll_y).max(0.0),
             width,
             height,
-            scale: (MAX_PX / largest).min(1.0),
+            scale: fit_scale(width, height, p.device_pixel_ratio),
         };
         let bytes = page
             .screenshot(
@@ -1330,6 +1428,12 @@ impl Annotate {
         let mut params = ScreenshotParams::builder()
             .format(CaptureScreenshotFormat::Webp)
             .quality(80);
+        let dpr = page
+            .evaluate("devicePixelRatio")
+            .await
+            .ok()
+            .and_then(|r| r.into_value::<f64>().ok())
+            .unwrap_or(1.0);
         let mut label = "visible page".to_string();
         if let Some(selector) = &args.selector {
             page.evaluate(format!(
@@ -1342,19 +1446,36 @@ impl Annotate {
                 ErrorData::invalid_params(format!("no element matches {selector}"), None)
             })?;
             let r: Rect = serde_json::from_value(info["rect"].clone()).map_err(internal)?;
-            params = params.clip(Viewport {
+            let (width, height) = (r.width.max(1.0), r.height.max(1.0));
+            params = params.capture_beyond_viewport(true).clip(Viewport {
                 x: r.x,
                 y: r.y,
-                width: r.width.max(1.0),
-                height: r.height.max(1.0),
-                scale: 1.0,
+                width,
+                height,
+                scale: fit_scale(width, height, dpr),
             });
             label = selector.clone();
         } else if args.full_page.unwrap_or(false) {
-            params = params.full_page(true);
+            // A clip over the whole document, captured beyond the viewport.
+            // chromiumoxide's own full_page resizes the viewport and then
+            // clears the device metrics, which drops set_viewport.
+            let size: (f64, f64) = page
+                .evaluate("[Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0), Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0)]")
+                .await
+                .map_err(internal)?
+                .into_value::<(f64, f64)>()
+                .map_err(internal)?;
+            let (width, height) = (size.0.max(1.0), size.1.max(1.0));
+            params = params.capture_beyond_viewport(true).clip(Viewport {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+                scale: fit_scale(width, height, dpr),
+            });
             label = "full page".into();
         }
-        let bytes = Self::screenshot_clean(&page, params.build()).await?;
+        let bytes = self.screenshot_clean(&page, params.build()).await?;
         Ok(CallToolResult::success(vec![
             ContentBlock::text(format!(
                 "Screenshot of {label} on {}",
@@ -1395,9 +1516,8 @@ impl Annotate {
         .await
         .map_err(internal)?;
         let value =
-            json!({ "selector": args.selector, "message": args.message, "at": now_millis() })
-                .to_string();
-        Self::signal(&page, "highlight", Some(&value)).await?;
+            json!({ "selector": args.selector, "message": args.message, "at": now_millis() });
+        self.signal(&page, "highlight", value).await?;
         Ok(text(format!("Highlighted {}.", args.selector)))
     }
 
