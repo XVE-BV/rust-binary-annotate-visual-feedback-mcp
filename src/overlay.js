@@ -55,6 +55,10 @@
 				box-shadow: 0 8px 24px rgba(0,0,0,.5); transform: translateY(64%);
 				transition: transform .15s ease, box-shadow .15s ease; }
 			.dock:hover, .dock:focus-within, .dock.up { transform: translateY(-10px); box-shadow: 0 14px 32px rgba(0,0,0,.5); }
+			/* Invisible strip below the pill, moving with it: once raised it fills the
+			   gap to the window edge, so the pointer there keeps it up instead of the
+			   pill rising, losing the hover, sinking and rising again. */
+			.dock::after { content: ''; position: absolute; left: 0; right: 0; top: 100%; height: 16px; }
 			.dock button { border: 0; background: transparent; color: inherit; cursor: pointer; height: 38px; font: 500 14px/1 system-ui, sans-serif;
 				border-left: 1px solid rgba(255,255,255,.12); display: grid; place-items: center; }
 			.dock button:hover:not(:disabled) { background: rgba(255,255,255,.06); }
