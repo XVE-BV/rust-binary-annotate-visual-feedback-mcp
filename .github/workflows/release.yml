@@ -1,18 +1,31 @@
 # Push a tag like v0.2.0 (matching the version in Cargo.toml) to release:
-# builds the binary for 5 platforms, attaches them to a GitHub release, and
+# builds the binary for 5 platforms, attaches them to a GitHub release,
 # publishes the installable plugin (plugin/ + binaries, version stamped) as
-# the single commit of the dist branch, which the marketplace entry points to.
+# the single commit of the dist branch, which the marketplace entry points to,
+# and adds the release notes to CHANGELOG.md on main.
+#
+# Pull requests that touch this file, the launcher or Cargo.lock run only the
+# Linux builds and their old-glibc check, so a broken Linux binary shows up
+# before a tag does.
 name: Release
 
 on:
   push:
     tags: ['v*']
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - plugin/bin/annotate
+      - Cargo.lock
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
+    # Tags only: macOS runners are scarce, a pull request does not need one.
+    if: github.event_name == 'push'
     strategy:
       fail-fast: true
       matrix:
@@ -21,12 +34,12 @@ jobs:
         include:
           - { os: windows-latest, builds: "x86_64-pc-windows-msvc:annotate.exe", ext: ".exe" }
           - { os: macos-latest, builds: "aarch64-apple-darwin:annotate-darwin-arm64 x86_64-apple-darwin:annotate-darwin-x64", ext: "" }
-          - { os: ubuntu-latest, builds: "x86_64-unknown-linux-gnu:annotate-linux-x64", ext: "" }
-          - { os: ubuntu-24.04-arm, builds: "aarch64-unknown-linux-gnu:annotate-linux-arm64", ext: "" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Tag must match Cargo.toml
         shell: bash
@@ -55,10 +68,70 @@ jobs:
           path: out/*
           if-no-files-found: error
 
+  build-linux:
+    name: Linux build (${{ matrix.os }})
+    strategy:
+      fail-fast: true
+      matrix:
+        # Static musl binaries: no glibc version requirement. Nothing in the
+        # dependency tree compiles C (no cc, ring or openssl in Cargo.lock).
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: annotate-linux-x64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: annotate-linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Tag must match Cargo.toml
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+      - name: Build
+        shell: bash
+        run: |
+          mkdir -p out
+          rustup target add "${{ matrix.target }}"
+          cargo build --release --locked --target "${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/annotate" "out/${{ matrix.name }}"
+
+      # Runs the binary through the launcher, laid out as on the dist branch,
+      # on Debian 11 (glibc 2.31). `annotate wait --timeout 0` exits 2.
+      - name: Run on old glibc (debian:11)
+        shell: bash
+        run: |
+          mkdir -p check
+          cp plugin/bin/annotate "out/${{ matrix.name }}" check/
+          chmod +x check/*
+          code=0
+          docker run --rm -v "$PWD/check:/plugin/bin:ro" debian:11 \
+            /plugin/bin/annotate wait --timeout 0 --dir /tmp/x || code=$?
+          if [ "$code" -ne 2 ]; then
+            echo "::error::annotate wait exited with $code on debian:11, expected 2"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries-${{ matrix.os }}
+          path: out/*
+          if-no-files-found: error
+
   release:
-    needs: build
+    if: github.event_name == 'push'
+    needs: [build, build-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -67,10 +140,16 @@ jobs:
           path: binaries
           merge-multiple: true
 
+      # On a rerun the release already exists: replace its binaries instead.
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" binaries/* --title "$GITHUB_REF_NAME" --generate-notes
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" binaries/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" binaries/* --title "$GITHUB_REF_NAME" --generate-notes
+          fi
 
       - name: Publish the plugin to the dist branch
         env:
@@ -89,3 +168,37 @@ jobs:
           git add -A
           git commit -q -m "annotate $GITHUB_REF_NAME (built from ${GITHUB_SHA::7})"
           git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" dist
+
+      # A release created with GITHUB_TOKEN starts no other workflow, so the
+      # changelog is written here, last, so a failed push to main cannot hold
+      # up dist. On a rerun the action sees the version and changes nothing.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: main
+
+      - name: Release notes
+        id: notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "body<<RELEASE_NOTES_EOF"
+            gh release view "$GITHUB_REF_NAME" --json body --jq .body
+            echo "RELEASE_NOTES_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Update Changelog
+        uses: stefanzweifel/changelog-updater-action@f7c43fed0c8760b25199be6eae5c28fc22830ec6 # v1.13.3
+        with:
+          latest-version: ${{ github.ref_name }}
+          release-notes: ${{ steps.notes.outputs.body }}
+          path-to-changelog: main/CHANGELOG.md
+
+      - name: Commit updated CHANGELOG
+        uses: stefanzweifel/git-auto-commit-action@d0b01107b5db882071f96de5dd4b54961ea93f4c # v7.2.1
+        with:
+          repository: main
+          branch: main
+          commit_message: "docs: update CHANGELOG for ${{ github.ref_name }}"
+          file_pattern: CHANGELOG.md
