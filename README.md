@@ -130,15 +130,16 @@ Tooling, as in our other Rust repos:
 - `rust-toolchain.toml` pins the compiler (with rustfmt and clippy) for local builds, hooks and CI.
 - [lefthook](https://lefthook.dev): run `lefthook install` once after cloning. pre-commit checks `cargo fmt`; pre-push runs clippy, the tests and `cargo deny check`, one after another.
 - [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`deny.toml`): advisories and the license allow list.
-- CI (`.github/workflows/ci.yml`): format, then clippy and tests on Linux, Windows and macOS, plus cargo-deny. Actions are pinned to commit SHAs; Dependabot keeps them and the crates current, and auto-merges minor and patch action bumps.
-- `CHANGELOG.md` gets each release's notes automatically.
+- CI (`.github/workflows/ci.yml`): format, then clippy on Linux and Windows and tests on Linux, Windows and macOS, plus cargo-deny and `node --check` on `src/overlay.js` and `src/inspect.js` (the binary embeds them, so a syntax error would otherwise only show in the browser). Actions are pinned to commit SHAs; Dependabot keeps them and the crates current, and auto-merges minor and patch action bumps.
+- Old-glibc check (`.github/workflows/release.yml`): the Linux binaries are static musl builds, and each one runs through `plugin/bin/annotate` in a Debian 11 container (glibc 2.31), where `annotate wait --timeout 0` must exit 2. It runs on every release and on pull requests that touch `release.yml`, the launcher or `Cargo.lock`.
+- `CHANGELOG.md`: the release workflow adds the release's generated notes and commits the file to `main`.
 
 ## Release
 
-1. Set the new version in `Cargo.toml`, commit.
+1. Set the new version in `Cargo.toml` and run `cargo build` so `Cargo.lock` picks it up too; the release builds with `--locked` and fails on a stale lock. Commit both files.
 2. Tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
 
-The release workflow builds the five binaries, attaches them to a GitHub release, and force-pushes the installable plugin (with the version stamped in `plugin.json`) to the `dist` branch. The XVE marketplace installs from that branch; users get the update when the version changes.
+The release workflow builds the five binaries, runs the Linux ones on Debian 11, attaches them to a GitHub release, force-pushes the installable plugin (with the version stamped in `plugin.json`) to the `dist` branch, and commits the release notes to `CHANGELOG.md` on `main`. The XVE marketplace installs from the `dist` branch; users get the update when the version changes. A failed run can be rerun: if the release exists, its binaries are replaced.
 
 ## Credits
 

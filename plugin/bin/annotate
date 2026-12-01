@@ -1,11 +1,12 @@
 #!/bin/sh
-# macOS/Linux launcher: runs the binary built for this machine.
-# Windows never runs this file; it starts annotate.exe next to it.
+# Launcher: runs the binary built for this machine. Claude Code on Windows
+# starts annotate.exe next to it; Git Bash, MSYS2 and Cygwin run this file.
 dir=$(dirname "$0")
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) exec "$dir/annotate-darwin-arm64" "$@" ;;
   Darwin-x86_64) exec "$dir/annotate-darwin-x64" "$@" ;;
   Linux-x86_64) exec "$dir/annotate-linux-x64" "$@" ;;
   Linux-aarch64) exec "$dir/annotate-linux-arm64" "$@" ;;
+  MINGW*|MSYS*|CYGWIN*) exec "$dir/annotate.exe" "$@" ;;
   *) echo "annotate: no binary for $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
