@@ -268,6 +268,19 @@ impl Annotate {
             .map_err(|e| internal(format!("updating {id}: {e}")))
     }
 
+    /// Check-and-set under the lock: saves only when `change` returns true.
+    async fn update_if(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Annotation) -> bool + Send + 'static,
+    ) -> Result<Option<Annotation>, ErrorData> {
+        let (dir, key) = (self.store.clone(), id.to_string());
+        tokio::task::spawn_blocking(move || store::update_if(&dir, &key, change))
+            .await
+            .map_err(internal)?
+            .map_err(|e| internal(format!("updating {id}: {e}")))
+    }
+
     fn me(&self, agent: Option<&str>) -> Claim {
         Claim {
             agent: agent.map_or_else(|| self.agent.clone(), str::to_owned),
@@ -478,28 +491,28 @@ impl Annotate {
         };
         let a = self.load(id)?;
         let mut content = self.content(&a)?;
-        if let Some(old) = &took_over {
-            content.insert(0, ContentBlock::text(format!(
-                "Taken over from {old}, whose session stopped. Check the thread and the project for work it may have left half done."
-            )));
-        }
-        if a.status == "open" || took_over.is_some() {
-            // The project before this change, for an undo. Kept from the first
-            // pickup: follow-ups and undos compare against the original.
-            let baseline = match a.baseline {
-                None => self.snapshot().await,
-                Some(_) => None,
-            };
-            let name = me.agent;
-            self.update(id, move |a| {
-                if a.status == "open" {
-                    a.status = "doing".into();
+        // The project before this change, for an undo. Kept from the first
+        // pickup: follow-ups and undos compare against the original.
+        let baseline = match a.baseline {
+            None => self.snapshot().await,
+            Some(_) => None,
+        };
+        let (name, from) = (me.agent, took_over.clone());
+        // Under the lock, so of several agents in this session (which share the
+        // claim) only one moves it: open becomes doing, or a stopped agent's
+        // "doing" is taken over. Anything else means someone got there first.
+        let moved = self
+            .update_if(id, move |a| {
+                let abandoned = a.status == "doing" && from.is_some();
+                if a.status != "open" && !abandoned {
+                    return false;
                 }
+                a.status = "doing".into();
                 if a.baseline.is_none() {
                     a.baseline = baseline;
                     a.claimed_at = Some(now_millis());
                 }
-                if let Some(old) = took_over {
+                if let (true, Some(old)) = (abandoned, from) {
                     a.messages.push(Message::new(
                         "claude",
                         format!("{name} took this over from {old}, whose session stopped."),
@@ -507,10 +520,18 @@ impl Annotate {
                     ));
                 }
                 a.agent = Some(name);
+                true
             })
             .await?;
-            self.push_current().await;
+        if moved.is_none() {
+            return Ok(None);
         }
+        if let Some(old) = took_over {
+            content.insert(0, ContentBlock::text(format!(
+                "Taken over from {old}, whose session stopped. Check the thread and the project for work it may have left half done."
+            )));
+        }
+        self.push_current().await;
         Ok(Some(CallToolResult::success(content)))
     }
 
@@ -1315,6 +1336,7 @@ async fn main() -> anyhow::Result<()> {
     let annotate = Annotate::new()?;
     let store_dir = annotate.store.clone();
     // Tells other sessions this one is alive, so its claims stay its own.
+    store::prune_heartbeats(&store_dir);
     let beat_dir = store_dir.clone();
     tokio::spawn(async move {
         loop {

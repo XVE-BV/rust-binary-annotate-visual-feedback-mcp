@@ -162,7 +162,14 @@ impl Annotation {
             return why;
         }
         if page_key(&self.url) == page_key(&other.url) {
-            let nested = |a: &str, b: &str| !b.is_empty() && a.starts_with(b);
+            // `b` is `a` or an ancestor of it: a prefix that ends where a selector
+            // part ends ("div > p" is not a prefix of "div > pre").
+            let nested = |a: &str, b: &str| {
+                !b.is_empty()
+                    && a.strip_prefix(b).is_some_and(|rest| {
+                        rest.is_empty() || rest.starts_with([' ', '.', '#', ':', '['])
+                    })
+            };
             if nested(&self.selector, &other.selector) || nested(&other.selector, &self.selector) {
                 why.push(Overlap::Element);
             } else if self.doc_rect_overlaps(other) {
@@ -363,6 +370,9 @@ mod tests {
             why(&title, &heading),
             ["same element, or one inside the other"]
         );
+        // A selector that merely starts with the same text is a different element.
+        let pre = pin("a-9", "main > h2x", 2000.0, "");
+        assert!(why(&pre, &heading).is_empty());
 
         let beside = pin("a-3", "main > p", 50.0, "patterns/query-loop.php");
         assert_eq!(

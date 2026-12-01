@@ -13,6 +13,7 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
 };
 
@@ -21,9 +22,11 @@ use serde::{Deserialize, Serialize};
 use crate::model::Annotation;
 
 /// How often a server touches its heartbeat file.
-pub const BEAT_EVERY: Duration = Duration::from_secs(15);
+/// Short, because a reconnect (/mcp) kills the old server without a clean exit:
+/// its pins wait this long before the new session can take them over.
+pub const BEAT_EVERY: Duration = Duration::from_secs(5);
 /// A server that hasn't touched its heartbeat for this long is gone.
-const STALE_AFTER: Duration = Duration::from_secs(60);
+const STALE_AFTER: Duration = Duration::from_secs(20);
 /// A lock older than this was left by a crashed process; a change takes milliseconds.
 const LOCK_EXPIRES: Duration = Duration::from_secs(10);
 
@@ -148,13 +151,32 @@ pub fn update(
     Ok(a)
 }
 
+/// Like `update`, but saves only when `change` returns true; None otherwise.
+/// For a check-and-set that must not race, e.g. moving a pin from open to doing.
+pub fn update_if(
+    dir: &Path,
+    id: &str,
+    change: impl FnOnce(&mut Annotation) -> bool,
+) -> io::Result<Option<Annotation>> {
+    let _lock = Lock::acquire(dir, id)?;
+    let mut a = load(dir, id)?;
+    if !change(&mut a) {
+        return Ok(None);
+    }
+    save(dir, &a)?;
+    Ok(Some(a))
+}
+
 pub fn claim_of(dir: &Path, id: &str) -> Option<Claim> {
     serde_json::from_str(&retry(|| fs::read_to_string(claim_path(dir, id))).ok()?).ok()
 }
 
 /// Claims a free annotation for `me`. True when `me` got it.
 pub fn try_claim(dir: &Path, id: &str, me: &Claim) -> io::Result<bool> {
-    let tmp = dir.join(format!("{id}.claim.tmp-{}", me.process));
+    // Unique per call: agents in one session claim from the same process.
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{id}.claim.tmp-{}-{call}", me.process));
     fs::write(&tmp, serde_json::to_vec(me).map_err(io::Error::other)?)?;
     // A hard link fails when the target exists: atomic, and the content is complete.
     let linked = fs::hard_link(&tmp, claim_path(dir, id));
@@ -200,6 +222,19 @@ pub fn beat(dir: &Path) -> io::Result<()> {
 /// On a clean exit: this server's claims become stale right away.
 pub fn stop_beating(dir: &Path) {
     let _ = fs::remove_file(beat_path(dir, std::process::id()));
+}
+
+/// Removes heartbeats of servers that were killed (a reconnect leaves one behind).
+pub fn prune_heartbeats(dir: &Path) {
+    for entry in fs::read_dir(dir.join("agents"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if age(&entry.path()).is_some_and(|age| age > STALE_AFTER) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 pub fn alive(dir: &Path, process: u32) -> bool {
