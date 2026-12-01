@@ -38,6 +38,7 @@ VERIFY (never resolve unseen):
 
 RESOLVE:
   resolve_annotation(id, note): what changed and where, one or two plain sentences the user can check. Never "should now".
+  refused with "the user replied while you worked" ⇒ wait_for_annotation picks the reply up as a follow-up; handle it, then resolve
   result lists pins whose changes touched the same files ⇒ screenshot each, link_annotations where they clash
   then wait_for_annotation again
 
@@ -48,7 +49,8 @@ UNDO ("Undo requested on <id>"):
   the text gives the route; follow it literally
   ├─ diff route: `git diff <before> <after> | git apply -R --check` from the project root; clean ⇒ run it without --check
   ├─ check fails ⇒ later work touched those files: revert only this pin's lines by hand, keep the rest
-  ├─ "Other agents were changing the project" ⇒ never reverse the whole diff; per file, only your own lines
+  ├─ "Other pins were being worked on in the same time window" ⇒ never reverse the whole diff; per file, only this pin's lines
+  ├─ "trees before and after your change are the same" ⇒ the change was outside git (nested repo, ignored path, database): revert from your note
   └─ no trees given ⇒ revert from your own note in messages
   database changes are not in git ⇒ revert them yourself
   screenshot: the element matches the pin's image again ⇒ resolve_annotation(note "Undone: …")
@@ -62,7 +64,7 @@ CONFLICTS ("Related annotations" block, or the list resolve returns):
   └─ approved pin at the same spot ⇒ the user accepted that state: ask before a new request reverses it
 
 OTHER AGENTS:
-  a pin held by another running session is theirs: get_annotation reads it, reply and resolve are refused. Leave their lines alone.
+  a pin held by another running session is theirs: get_annotation reads it (reading never claims), reply and resolve are refused. Leave their lines alone.
   "Taken over from <agent>" ⇒ that session stopped mid-work: read the thread, check git status and diff for half-done edits first
   status → claims: who holds what
 
