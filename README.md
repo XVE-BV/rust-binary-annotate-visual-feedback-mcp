@@ -29,7 +29,7 @@ Needs Google Chrome or Microsoft Edge. Binaries are built for Windows x64, macOS
 
 ## Use
 
-Ask Claude something like "open https://my-site.test in annotate and wait for my notes". A browser window opens on the page. Then:
+Type `/annotate:annotate https://my-site.test` (plain `/annotate https://my-site.test` works too when no other command uses that name), or ask in your own words: "open https://my-site.test in annotate and wait for my notes". Without a URL it keeps the page that is already open, or takes the project's local site from its docs. A browser window opens on the page. Then:
 
 | In the window | Does |
 |---|---|
@@ -86,6 +86,18 @@ The window keeps its own browser profile, so you log in to a site's admin once.
 | `reload_page`, `live_reload` | Reload after a change; turn live reload on or off |
 | `status` | Where things are stored, what's open, counts per status, which agent holds which pin, the `annotate wait` command |
 
+## Skills
+
+| Skill | Where it comes from | What it does |
+|---|---|---|
+| `annotate` (`/annotate [url]`) | the plugin, `plugin/skills/annotate/` | The entry point: picks the page, opens it, starts the ping and waits for pins |
+| `feedback-loop-skill` | the MCP server | How Claude works a pin: find the source, make the change, check it by screenshot, resolve, undo, conflicts, other agents |
+| `source-hints-skill` | the MCP server | How to make a site name the file behind each element: the contract, the local-only gate, WordPress and Laravel notes |
+
+The two served skills are the `skills/<name>/SKILL.md` files of this repo. They are compiled into the binary and offered over MCP (`skills/list`, `skills/get` and `skill://<name>/SKILL.md` resources, SEP-2640), so they always match the tools of the binary that serves them. Claude Code 2.1.331 or later lists them as skills of the server; any MCP client can read them as resources.
+
+To add one: a `skills/<name>/SKILL.md` whose frontmatter is exactly `name` and `description` (one line, at most 250 characters), plus a row in `src/skills.rs`. The tests fail when the two disagree.
+
 ## Storage
 
 - Annotations: `<project>/.annotate/` (one JSON and one WebP per annotation, plus `<id>.claim` while an agent has one and `agents/` heartbeats). Claude Code starts the server in the project folder. Add `.annotate/` to `.gitignore`. Set `ANNOTATE_DIR` to put them elsewhere.
@@ -98,7 +110,7 @@ A site can tell annotate where its HTML comes from, so Claude edits the right fi
 - `data-annotate-*` attributes on elements. annotate collects them from the selected element up to `<html>`, nearest first. Convention: `block`, `part`, `pattern`, `post`, and `source` (a project-relative path, or a description such as `database: post 12 content`).
 - Page-level JSON in `<script type="application/json" id="annotate-context">`, e.g. `{"template": "...", "template_source": "...", "theme": "..."}`.
 
-WordPress: [`local-annotate.php`](https://github.com/XVE-BV/wordpress-fresh-boilerplate/blob/main/public/wp-content/mu-plugins/local-annotate.php) in the WordPress boilerplate tags blocks with their template part, pattern file or post, and notices when a Site Editor copy in the database overrides the theme file. A Laravel adapter (route, controller, Blade views, Livewire components) is planned.
+WordPress: [`local-annotate.php`](https://github.com/XVE-BV/wordpress-fresh-boilerplate/blob/main/public/wp-content/mu-plugins/local-annotate.php) in the WordPress boilerplate tags blocks with their template part, pattern file or post, and notices when a Site Editor copy in the database overrides the theme file. For Laravel and other stacks there is no ready adapter yet; `source-hints-skill` tells Claude how to add the hints to a project.
 
 ## Development
 

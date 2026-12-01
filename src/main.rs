@@ -10,6 +10,7 @@
 //! logins, is shared across projects in the user's local data directory.
 
 mod model;
+mod skills;
 mod snapshot;
 mod store;
 mod watch;
@@ -41,9 +42,15 @@ use chromiumoxide::{
 use futures::StreamExt;
 use model::{Annotation, Message, Payload, Rect, page_key, where_from};
 use rmcp::{
-    ErrorData, ServerHandler, ServiceExt,
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock},
+    model::{
+        CallToolResult, ContentBlock, GetSkillRequestParams, GetSkillResult, Implementation,
+        ListResourcesResult, ListSkillsResult, PaginatedRequestParams, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, ResourceContents, ServerCapabilities,
+        ServerConfig,
+    },
+    service::RequestContext,
     tool, tool_handler, tool_router,
     transport::stdio,
 };
@@ -1325,7 +1332,64 @@ fn related_lines(a: &Annotation, all: &[Annotation]) -> Vec<String> {
 }
 
 #[tool_handler]
-impl ServerHandler for Annotate {}
+impl ServerHandler for Annotate {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                // Resources and skills: the SKILL.md files compiled into the
+                // binary (skills.rs), for hosts that load skills over MCP.
+                .enable_resources()
+                .enable_skills()
+                .build(),
+        )
+        // Named here: rmcp's from_build_env() reports rmcp's own name and version.
+        .with_server_info(Implementation::new("annotate", env!("CARGO_PKG_VERSION")))
+    }
+
+    async fn list_skills(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, ErrorData> {
+        Ok(ListSkillsResult::with_all_items(skills::list()))
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, ErrorData> {
+        skills::get(&request.uri)
+            .map(GetSkillResult::new)
+            .ok_or_else(|| {
+                ErrorData::invalid_params(format!("unknown skill {}", request.uri), None)
+            })
+    }
+
+    async fn list_resources(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        Ok(ListResourcesResult::with_all_items(skills::resources()))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        let Some(text) = skills::read(&request.uri) else {
+            return Err(ErrorData::resource_not_found(
+                format!("unknown resource {}", request.uri),
+                None,
+            ));
+        };
+        let contents = ResourceContents::text(text, request.uri).with_mime_type("text/markdown");
+        Ok(ReadResourceResult::new(vec![contents]).into())
+    }
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
