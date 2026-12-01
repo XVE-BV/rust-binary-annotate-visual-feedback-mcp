@@ -89,6 +89,14 @@ claude plugin install annotate@annotate-dev
 
 After rebuilding, stop the running server (it locks the binary), copy again, and reconnect it with `/mcp`.
 
+Tooling, as in our other Rust repos:
+
+- `rust-toolchain.toml` pins the compiler (with rustfmt and clippy) for local builds, hooks and CI.
+- [lefthook](https://lefthook.dev): run `lefthook install` once after cloning. pre-commit checks `cargo fmt`; pre-push runs clippy, the tests and `cargo deny check`, one after another.
+- [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`deny.toml`): advisories and the license allow list.
+- CI (`.github/workflows/ci.yml`): format, then clippy and tests on Linux, Windows and macOS, plus cargo-deny. Actions are pinned to commit SHAs; Dependabot keeps them and the crates current, and auto-merges minor and patch action bumps.
+- `CHANGELOG.md` gets each release's notes automatically.
+
 ## Release
 
 1. Set the new version in `Cargo.toml`, commit.
