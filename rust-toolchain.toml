@@ -1,0 +1,4 @@
+# One rustc for everyone: local builds, lefthook and CI. Bump deliberately.
+[toolchain]
+channel = "1.97.1"
+components = ["rustfmt", "clippy"]

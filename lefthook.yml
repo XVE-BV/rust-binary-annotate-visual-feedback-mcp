@@ -1,0 +1,21 @@
+# Git hooks managed by lefthook (https://lefthook.dev).
+# After cloning, run `lefthook install` once to wire the hooks into .git/hooks.
+
+pre-commit:
+  commands:
+    fmt:
+      glob: "**/*.rs"
+      run: cargo fmt --all --check
+
+pre-push:
+  # Serial on purpose: all three compile through one cargo target-dir lock,
+  # so running them in parallel only adds "waiting for file lock" stalls.
+  # Ordered fastest-fail first.
+  parallel: false
+  commands:
+    clippy:
+      run: cargo clippy --locked --all-targets --all-features -- -D warnings
+    test:
+      run: cargo test --locked
+    deny:
+      run: cargo deny check

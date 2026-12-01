@@ -1,0 +1,36 @@
+# cargo-deny: run `cargo deny check` (lefthook pre-push and CI do).
+
+[graph]
+targets = []
+
+[advisories]
+version = 2
+# Add RUSTSEC IDs here only after confirming no upstream fix is available.
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+    # Permissive, equivalent to MIT.
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    # Permissive data license (webpki-roots CA bundle), no copyleft.
+    "CDLA-Permissive-2.0",
+    # Public-domain dedication.
+    "CC0-1.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "warn"
+unknown-git = "warn"
