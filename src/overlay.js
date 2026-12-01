@@ -196,7 +196,7 @@
 		const pop = $('.pop'), target = $('.target'), text = $('.pop textarea');
 		const panel = $('.panel'), body = $('.body'), replyText = $('.reply textarea');
 		let active = false, start = null, sel = null, cycle = null;
-		let pinList = [], panelId = null, armed = null, liveOn = true;
+		let pinList = [], panelId = null, armed = null, liveOn = true, sending = null;
 		const images = new Map();
 
 		const own = (el) => el === ui || el === pinsHost;
@@ -207,9 +207,10 @@
 		const plural = (n) => `${n} annotation${n === 1 ? '' : 's'}`;
 		const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-		// Live reload waits while the user is typing, so a reload never eats a prompt.
+		// Live reload waits while the user is typing, or a prompt is on its way
+		// to the server, so a reload never eats a prompt or a reply draft.
 		function updateBusy() {
-			const busy = !!sel || replyText.value.trim() !== '';
+			const busy = !!sel || !!sending || (!!panelId && replyText.value.trim() !== '');
 			if (busy) html.setAttribute('data-annotate-busy', '1');
 			else html.removeAttribute('data-annotate-busy');
 		}
@@ -222,8 +223,10 @@
 
 		function setActive(on) {
 			active = on;
+			// Annotate mode survives a live reload.
+			try { if (on) sessionStorage.setItem('annotate-active', '1'); else sessionStorage.removeItem('annotate-active'); } catch { /* storage blocked */ }
 			fab.classList.toggle('on', on);
-			dock.classList.toggle('up', on);
+			dock.classList.toggle('up', on || !!armed);
 			fab.textContent = on ? '✕ Stop annotating' : '✎ Annotate';
 			layer.style.display = on ? 'block' : 'none';
 			if (!on) { hover.style.display = box.style.display = pop.style.display = badge.style.display = 'none'; sel = cycle = null; updateBusy(); }
@@ -383,13 +386,19 @@
 				source: sourceFor(el),
 				styles: stylesFor(el),
 			};
+			// Busy until the server has it (ack), so a reload can't land mid-capture.
+			sending = setTimeout(sent, 4000); // in case no ack comes
 			cancel();
 			// Hide the whole overlay so the screenshot shows the page as the user saw it.
 			ui.style.display = pinsHost.style.display = 'none';
-			requestAnimationFrame(() => requestAnimationFrame(() => {
-				send(payload);
-				setTimeout(() => { ui.style.display = pinsHost.style.display = ''; }, 4000); // in case no ack comes
-			}));
+			requestAnimationFrame(() => requestAnimationFrame(() => send(payload)));
+		}
+
+		function sent() {
+			clearTimeout(sending);
+			sending = null;
+			ui.style.display = pinsHost.style.display = '';
+			updateBusy();
 		}
 
 		// ── Pins and the side panel ─────────────────────────────────────────
@@ -445,6 +454,7 @@
 			panelId = null;
 			try { sessionStorage.removeItem('annotate-panel'); } catch { /* storage blocked */ }
 			panel.classList.remove('open');
+			updateBusy();
 		}
 
 		function step(delta) {
@@ -572,7 +582,7 @@
 				if (name === 'data-annotate-live') { liveOn = html.getAttribute(name) === '1'; updateLive(); }
 				if (name === 'data-annotate-ack') {
 					html.removeAttribute(name);
-					ui.style.display = pinsHost.style.display = '';
+					sent();
 				}
 				// Claude's screenshots: keep pins and buttons out of the picture.
 				if (name === 'data-annotate-hidden') ui.style.visibility = pinsHost.style.visibility = 'hidden';
@@ -619,6 +629,9 @@
 		let reopen = null;
 		try { reopen = sessionStorage.getItem('annotate-panel'); } catch { /* storage blocked */ }
 		if (reopen) { panelId = reopen; renderPins(); }
+		let wasActive = null;
+		try { wasActive = sessionStorage.getItem('annotate-active'); } catch { /* storage blocked */ }
+		if (wasActive) setActive(true);
 	}
 
 	if (document.documentElement && document.body) boot();

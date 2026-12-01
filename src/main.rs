@@ -67,8 +67,9 @@ const WORLD: &str = "annotate";
 const BINDING: &str = "__annotate";
 /// Sent to the opened site so it can add source hints (see the WordPress mu-plugin).
 const COOKIE: &str = "annotate";
-/// Re-requests every stylesheet, so CSS changes show without a reload.
-const CSS_SWAP_JS: &str = "(() => { const v = Date.now(); for (const l of document.querySelectorAll('link[rel=\"stylesheet\"]')) { const u = new URL(l.href); u.searchParams.set('annotate-v', v); l.href = u.href; } })()";
+/// Re-requests the stylesheets whose file name is in `names` and returns the
+/// names it found, so CSS changes show without a reload.
+const CSS_SWAP_JS: &str = "(names) => { const v = Date.now(), found = []; for (const l of document.querySelectorAll('link[rel=\"stylesheet\"]')) { const u = new URL(l.href, location.href); const name = decodeURIComponent(u.pathname.split('/').pop()); if (!names.includes(name)) continue; u.searchParams.set('annotate-v', v); l.href = u.href; found.push(name); } return found; }";
 
 struct Session {
     browser: Browser,
@@ -722,7 +723,18 @@ impl Annotate {
             Ok((watcher, mut batches)) => {
                 let (this, p) = (self.clone(), page.clone());
                 tokio::spawn(async move {
-                    while let Some(changed) = batches.recv().await {
+                    while let Some(mut changed) = batches.recv().await {
+                        if !this.live.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        // As long as the user is typing; stops when the window is gone.
+                        if !this.wait_until_idle(&p, generation).await {
+                            break;
+                        }
+                        // What changed in the meantime goes into the same update.
+                        while let Ok(more) = batches.try_recv() {
+                            changed.extend(more);
+                        }
                         this.on_files_changed(&p, changed).await;
                     }
                 });
@@ -730,6 +742,8 @@ impl Annotate {
             }
             Err(e) => {
                 eprintln!("annotate: live reload unavailable: {e}");
+                // Say so in status and in the ⟳ button instead of claiming it's on.
+                self.live.store(false, Ordering::Relaxed);
                 None
             }
         };
@@ -773,13 +787,14 @@ impl Annotate {
         }
     }
 
-    /// Code changed: swap stylesheets for CSS-only changes, reload otherwise.
-    /// Waits while the user is typing a prompt or reply, so nothing is lost.
-    async fn on_files_changed(&self, page: &Page, changed: Vec<PathBuf>) {
-        if !self.live.load(Ordering::Relaxed) {
-            return;
-        }
-        for _ in 0..240 {
+    /// Waits while the user is typing a prompt or reply, or the overlay is
+    /// sending one, however long that takes. False when the window is gone.
+    async fn wait_until_idle(&self, page: &Page, generation: u64) -> bool {
+        loop {
+            if !self.is_current(generation).await {
+                return false;
+            }
+            // An error means the page is between documents: nothing to lose.
             let busy = page
                 .evaluate("document.documentElement.hasAttribute('data-annotate-busy')")
                 .await
@@ -787,28 +802,41 @@ impl Annotate {
                 .and_then(|r| r.into_value::<bool>().ok())
                 .unwrap_or(false);
             if !busy {
-                break;
+                return true;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        let mut names: Vec<String> = changed
+    }
+
+    /// Code changed: swap the changed stylesheets in place when every changed
+    /// file is CSS loaded with a <link>; reload otherwise (PHP, templates, JS,
+    /// CSS that is inlined or @imported).
+    async fn on_files_changed(&self, page: &Page, mut changed: Vec<PathBuf>) {
+        changed.sort();
+        changed.dedup();
+        let names: Vec<String> = changed
             .iter()
             .filter_map(|p| p.file_name()?.to_str().map(str::to_owned))
             .collect();
-        names.dedup();
-        let more = names.len().saturating_sub(3);
-        names.truncate(3);
-        let label = if more > 0 {
-            format!("{} and {more} more", names.join(", "))
-        } else {
-            names.join(", ")
-        };
-        if changed.iter().all(|p| watch::is_css(p)) {
-            let _ = page.evaluate(CSS_SWAP_JS).await;
-        } else if let Err(e) = page.reload().await {
+        let mut swapped = false;
+        if changed.iter().all(|p| watch::is_css(p))
+            && let Ok(list) = serde_json::to_string(&names)
+            && let Ok(found) = page.evaluate(format!("({CSS_SWAP_JS})({list})")).await
+        {
+            let found: Vec<String> = found.into_value().unwrap_or_default();
+            swapped = names.iter().all(|n| found.contains(n));
+        }
+        if !swapped && let Err(e) = page.reload().await {
             eprintln!("annotate: reload failed: {e}");
             return;
         }
+        let more = names.len().saturating_sub(3);
+        let shown = names[..names.len().min(3)].join(", ");
+        let label = if more > 0 {
+            format!("{shown} and {more} more")
+        } else {
+            shown
+        };
         Self::toast(page, &format!("Updated: {label}")).await;
     }
 
