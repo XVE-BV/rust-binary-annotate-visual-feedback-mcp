@@ -33,7 +33,7 @@ use chromiumoxide::{
         network::SetCookieParams,
         page::{
             AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat, EventLoadEventFired,
-            Viewport,
+            EventNavigatedWithinDocument, Viewport,
         },
     },
     cdp::js_protocol::runtime::{AddBindingParams, EventBindingCalled},
@@ -704,6 +704,18 @@ impl Annotate {
         let (this, p) = (self.clone(), page.clone());
         tokio::spawn(async move {
             while loads.next().await.is_some() {
+                this.push_state(&p).await;
+            }
+        });
+        // A single-page app changing route (history.pushState, #fragment): same
+        // document, other page, so its own pins. The trash then clears the right ones.
+        let mut routes = page
+            .event_listener::<EventNavigatedWithinDocument>()
+            .await
+            .map_err(internal)?;
+        let (this, p) = (self.clone(), page.clone());
+        tokio::spawn(async move {
+            while routes.next().await.is_some() {
                 this.push_state(&p).await;
             }
         });
