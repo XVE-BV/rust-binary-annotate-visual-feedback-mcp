@@ -36,7 +36,10 @@ use chromiumoxide::{
             EventNavigatedWithinDocument, Viewport,
         },
     },
-    cdp::js_protocol::runtime::{AddBindingParams, EventBindingCalled},
+    cdp::js_protocol::runtime::{
+        AddBindingParams, EvaluateParams, EventBindingCalled, EventExecutionContextCreated,
+        EventExecutionContextsCleared, ExecutionContextId,
+    },
     handler::Handler,
     page::ScreenshotParams,
 };
@@ -96,6 +99,10 @@ struct Annotate {
     live: Arc<AtomicBool>,
     /// Counts browser launches, see Session::generation.
     launches: Arc<AtomicU64>,
+    /// The overlay's isolated world in the window's top frame: the server talks
+    /// to the overlay only there, so the page's own scripts can't read the
+    /// prompts, threads and screenshots, or forge pins.
+    overlay: Arc<Mutex<Option<ExecutionContextId>>>,
     /// This server process: claims belong to a session.
     process: u32,
     /// Name on this session's claims, unless the agent gives its own.
@@ -266,6 +273,7 @@ impl Annotate {
             arrived: Arc::new(Notify::new()),
             live: Arc::new(AtomicBool::new(true)),
             launches: Arc::new(AtomicU64::new(0)),
+            overlay: Arc::new(Mutex::new(None)),
             process,
             agent: format!("agent-{process}"),
         })
@@ -429,23 +437,45 @@ impl Annotate {
             })
     }
 
-    /// Sets (or with None removes) a data-annotate-* attribute on <html>; the overlay reacts to it.
-    async fn signal(page: &Page, name: &str, value: Option<&str>) -> Result<(), ErrorData> {
-        let js = match value {
-            Some(v) => format!(
-                "document.documentElement.setAttribute('data-annotate-{name}', {})",
-                serde_json::to_string(v).map_err(internal)?
-            ),
-            None => format!("document.documentElement.removeAttribute('data-annotate-{name}')"),
-        };
-        page.evaluate(js).await.map_err(internal)?;
+    /// Hands the overlay one piece of state (pins, live, ack, image, toast,
+    /// highlight, hidden; `Value::Null` clears it), in its own isolated world.
+    async fn signal(&self, page: &Page, name: &str, value: Value) -> Result<(), ErrorData> {
+        let ctx = self.overlay_context().await.ok_or_else(|| {
+            internal("the overlay isn't loaded in the annotate window (yet); try again")
+        })?;
+        let js = format!(
+            "globalThis.__annotateReceive?.({}, {value})",
+            serde_json::to_string(name).map_err(internal)?
+        );
+        let call = EvaluateParams::builder()
+            .expression(js)
+            .context_id(ctx)
+            .build()
+            .map_err(internal)?;
+        page.execute(call).await.map_err(internal)?;
         Ok(())
     }
 
+    /// The overlay's context; right after a navigation it takes a moment to exist.
+    async fn overlay_context(&self) -> Option<ExecutionContextId> {
+        for _ in 0..30 {
+            if let Some(ctx) = *self.overlay.lock().await {
+                return Some(ctx);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    }
+
     /// A short notice above the dock, e.g. "Updated: style.css".
-    async fn toast(page: &Page, message: &str) {
-        let value = json!({ "text": message, "at": now_millis() }).to_string();
-        let _ = Self::signal(page, "toast", Some(&value)).await;
+    async fn toast(&self, page: &Page, message: &str) {
+        let _ = self
+            .signal(
+                page,
+                "toast",
+                json!({ "text": message, "at": now_millis() }),
+            )
+            .await;
     }
 
     async fn inspect_on(page: &Page, selector: &str) -> Result<Option<Value>, ErrorData> {
@@ -492,18 +522,11 @@ impl Annotate {
                 })
             })
             .collect();
-        let Ok(attr) = serde_json::to_string(&pins) else {
-            return;
-        };
-        if let Err(e) = Self::signal(page, "pins", Some(&attr)).await {
+        if let Err(e) = self.signal(page, "pins", Value::Array(pins)).await {
             eprintln!("annotate: pin update failed: {}", e.message);
         }
-        let live = if self.live.load(Ordering::Relaxed) {
-            "1"
-        } else {
-            "0"
-        };
-        let _ = Self::signal(page, "live", Some(live)).await;
+        let live = self.live.load(Ordering::Relaxed);
+        let _ = self.signal(page, "live", json!(live)).await;
     }
 
     async fn push_current(&self) {
@@ -600,11 +623,15 @@ impl Annotate {
     }
 
     /// Screenshot with the overlay hidden, so pins don't end up in the picture.
-    async fn screenshot_clean(page: &Page, params: ScreenshotParams) -> Result<Vec<u8>, ErrorData> {
-        Self::signal(page, "hidden", Some("1")).await?;
+    async fn screenshot_clean(
+        &self,
+        page: &Page,
+        params: ScreenshotParams,
+    ) -> Result<Vec<u8>, ErrorData> {
+        self.signal(page, "hidden", json!(true)).await?;
         tokio::time::sleep(Duration::from_millis(120)).await;
         let shot = page.screenshot(params).await.map_err(internal);
-        Self::signal(page, "hidden", None).await?;
+        self.signal(page, "hidden", Value::Null).await?;
         shot
     }
 
@@ -662,6 +689,39 @@ impl Annotate {
         for tab in stale_tabs {
             let _ = tab.close().await;
         }
+        // Follow the overlay's world in the top frame: a new one per document.
+        *self.overlay.lock().await = None;
+        let mut created = page
+            .event_listener::<EventExecutionContextCreated>()
+            .await
+            .map_err(internal)?;
+        let (overlay, p) = (self.overlay.clone(), page.clone());
+        tokio::spawn(async move {
+            while let Some(event) = created.next().await {
+                let context = &event.context;
+                let frame = context
+                    .aux_data
+                    .as_ref()
+                    .and_then(|aux| aux["frameId"].as_str().map(str::to_owned));
+                let top = p.mainframe().await.ok().flatten();
+                if context.name == WORLD
+                    && frame.is_some()
+                    && frame == top.map(|f| f.inner().clone())
+                {
+                    *overlay.lock().await = Some(context.id);
+                }
+            }
+        });
+        let mut cleared = page
+            .event_listener::<EventExecutionContextsCleared>()
+            .await
+            .map_err(internal)?;
+        let overlay = self.overlay.clone();
+        tokio::spawn(async move {
+            while cleared.next().await.is_some() {
+                *overlay.lock().await = None;
+            }
+        });
         page.execute(
             AddBindingParams::builder()
                 .name(BINDING)
@@ -814,12 +874,27 @@ impl Annotate {
                 return false;
             }
             // An error means the page is between documents: nothing to lose.
-            let busy = page
-                .evaluate("document.documentElement.hasAttribute('data-annotate-busy')")
-                .await
-                .ok()
-                .and_then(|r| r.into_value::<bool>().ok())
-                .unwrap_or(false);
+            // An error means the page is between documents: nothing to lose.
+            let ctx = *self.overlay.lock().await;
+            let busy = match ctx {
+                Some(ctx) => EvaluateParams::builder()
+                    .expression("globalThis.__annotateBusy === true")
+                    .context_id(ctx)
+                    .return_by_value(true)
+                    .build()
+                    .ok(),
+                None => None,
+            };
+            let busy = match busy {
+                Some(call) => page
+                    .execute(call)
+                    .await
+                    .ok()
+                    .and_then(|r| r.result.result.value.clone())
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                None => false,
+            };
             if !busy {
                 return true;
             }
@@ -856,7 +931,7 @@ impl Annotate {
         } else {
             shown
         };
-        Self::toast(page, &format!("Updated: {label}")).await;
+        self.toast(page, &format!("Updated: {label}")).await;
     }
 
     /// Messages from the overlay: a new annotation, a reply in a pin's thread,
@@ -878,7 +953,7 @@ impl Annotate {
                 if let Some(image) = &a.image {
                     let bytes = tokio::fs::read(self.store.join(image)).await?;
                     let value = json!({ "id": a.id, "src": format!("data:image/webp;base64,{}", B64.encode(bytes)) });
-                    Self::signal(page, "image", Some(&value.to_string()))
+                    self.signal(page, "image", value)
                         .await
                         .map_err(|e| anyhow::anyhow!(e.message))?;
                 }
@@ -975,11 +1050,11 @@ impl Annotate {
         };
         let saved = self.save(&a);
         if let Err(e) = &saved {
-            Self::toast(page, &format!("Not saved: {}", e.message)).await;
+            self.toast(page, &format!("Not saved: {}", e.message)).await;
         }
         self.push_state(page).await;
         // The overlay hid itself for the screenshot; this tells it to come back.
-        Self::signal(page, "ack", Some(&client_ref))
+        self.signal(page, "ack", json!(client_ref))
             .await
             .map_err(|e| anyhow::anyhow!(e.message))?;
         saved.map_err(|e| anyhow::anyhow!(e.message))?;
@@ -1354,7 +1429,7 @@ impl Annotate {
             params = params.full_page(true);
             label = "full page".into();
         }
-        let bytes = Self::screenshot_clean(&page, params.build()).await?;
+        let bytes = self.screenshot_clean(&page, params.build()).await?;
         Ok(CallToolResult::success(vec![
             ContentBlock::text(format!(
                 "Screenshot of {label} on {}",
@@ -1395,9 +1470,8 @@ impl Annotate {
         .await
         .map_err(internal)?;
         let value =
-            json!({ "selector": args.selector, "message": args.message, "at": now_millis() })
-                .to_string();
-        Self::signal(&page, "highlight", Some(&value)).await?;
+            json!({ "selector": args.selector, "message": args.message, "at": now_millis() });
+        self.signal(&page, "highlight", value).await?;
         Ok(text(format!("Highlighted {}.", args.selector)))
     }
 
