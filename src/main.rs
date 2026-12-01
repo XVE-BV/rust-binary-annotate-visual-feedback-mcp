@@ -211,6 +211,12 @@ struct LiveArgs {
     on: Option<bool>,
 }
 
+/// Screenshot scale that keeps the longest side of the output under WebP's
+/// 16383 px limit (a tall element or page at a high pixel ratio).
+fn fit_scale(width: f64, height: f64, device_pixel_ratio: f64) -> f64 {
+    (16_000.0 / (width.max(height) * device_pixel_ratio.max(1.0))).min(1.0)
+}
+
 fn internal(e: impl std::fmt::Display) -> ErrorData {
     ErrorData::internal_error(e.to_string(), None)
 }
@@ -441,8 +447,17 @@ impl Annotate {
     /// highlight, hidden; `Value::Null` clears it), in its own isolated world.
     async fn signal(&self, page: &Page, name: &str, value: Value) -> Result<(), ErrorData> {
         let ctx = self.overlay_context().await.ok_or_else(|| {
-            internal("the overlay isn't loaded in the annotate window (yet); try again")
+            internal("the annotate overlay isn't on this page (an error page, a PDF?)")
         })?;
+        Self::signal_in(ctx, page, name, value).await
+    }
+
+    async fn signal_in(
+        ctx: ExecutionContextId,
+        page: &Page,
+        name: &str,
+        value: Value,
+    ) -> Result<(), ErrorData> {
         let js = format!(
             "globalThis.__annotateReceive?.({}, {value})",
             serde_json::to_string(name).map_err(internal)?
@@ -456,9 +471,11 @@ impl Annotate {
         Ok(())
     }
 
-    /// The overlay's context; right after a navigation it takes a moment to exist.
+    /// The overlay's context. Right after a load it can take a moment to
+    /// exist; a page without the overlay (error page, PDF) never has one, so
+    /// the wait is short.
     async fn overlay_context(&self) -> Option<ExecutionContextId> {
-        for _ in 0..30 {
+        for _ in 0..5 {
             if let Some(ctx) = *self.overlay.lock().await {
                 return Some(ctx);
             }
@@ -522,11 +539,15 @@ impl Annotate {
                 })
             })
             .collect();
-        if let Err(e) = self.signal(page, "pins", Value::Array(pins)).await {
+        // One lookup for both: on a page without the overlay this costs one short wait.
+        let Some(ctx) = self.overlay_context().await else {
+            return;
+        };
+        if let Err(e) = Self::signal_in(ctx, page, "pins", Value::Array(pins)).await {
             eprintln!("annotate: pin update failed: {}", e.message);
         }
         let live = self.live.load(Ordering::Relaxed);
-        let _ = self.signal(page, "live", json!(live)).await;
+        let _ = Self::signal_in(ctx, page, "live", json!(live)).await;
     }
 
     async fn push_current(&self) {
@@ -623,15 +644,20 @@ impl Annotate {
     }
 
     /// Screenshot with the overlay hidden, so pins don't end up in the picture.
+    /// A page without the overlay is captured as it is.
     async fn screenshot_clean(
         &self,
         page: &Page,
         params: ScreenshotParams,
     ) -> Result<Vec<u8>, ErrorData> {
-        self.signal(page, "hidden", json!(true)).await?;
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        let hidden = self.signal(page, "hidden", json!(true)).await.is_ok();
+        if hidden {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
         let shot = page.screenshot(params).await.map_err(internal);
-        self.signal(page, "hidden", Value::Null).await?;
+        if hidden {
+            let _ = self.signal(page, "hidden", Value::Null).await;
+        }
         shot
     }
 
@@ -1062,19 +1088,16 @@ impl Annotate {
         Ok(())
     }
 
-    /// The selected area as WebP, scaled down when it would pass WebP's
-    /// 16383 px limit (a tall wrapper at a high pixel ratio).
+    /// The selected area as WebP, scaled down when it would pass WebP's limit.
     async fn capture_image(&self, page: &Page, p: &Payload, id: &str) -> anyhow::Result<String> {
-        const MAX_PX: f64 = 16_000.0;
         let (width, height) = (p.rect.width.max(1.0), p.rect.height.max(1.0));
-        let largest = width.max(height) * p.device_pixel_ratio.max(1.0);
         // Clip is in document coordinates: viewport rect plus scroll offset.
         let clip = Viewport {
             x: (p.rect.x + p.scroll_x).max(0.0),
             y: (p.rect.y + p.scroll_y).max(0.0),
             width,
             height,
-            scale: (MAX_PX / largest).min(1.0),
+            scale: fit_scale(width, height, p.device_pixel_ratio),
         };
         let bytes = page
             .screenshot(
@@ -1405,6 +1428,12 @@ impl Annotate {
         let mut params = ScreenshotParams::builder()
             .format(CaptureScreenshotFormat::Webp)
             .quality(80);
+        let dpr = page
+            .evaluate("devicePixelRatio")
+            .await
+            .ok()
+            .and_then(|r| r.into_value::<f64>().ok())
+            .unwrap_or(1.0);
         let mut label = "visible page".to_string();
         if let Some(selector) = &args.selector {
             page.evaluate(format!(
@@ -1417,16 +1446,33 @@ impl Annotate {
                 ErrorData::invalid_params(format!("no element matches {selector}"), None)
             })?;
             let r: Rect = serde_json::from_value(info["rect"].clone()).map_err(internal)?;
-            params = params.clip(Viewport {
+            let (width, height) = (r.width.max(1.0), r.height.max(1.0));
+            params = params.capture_beyond_viewport(true).clip(Viewport {
                 x: r.x,
                 y: r.y,
-                width: r.width.max(1.0),
-                height: r.height.max(1.0),
-                scale: 1.0,
+                width,
+                height,
+                scale: fit_scale(width, height, dpr),
             });
             label = selector.clone();
         } else if args.full_page.unwrap_or(false) {
-            params = params.full_page(true);
+            // A clip over the whole document, captured beyond the viewport.
+            // chromiumoxide's own full_page resizes the viewport and then
+            // clears the device metrics, which drops set_viewport.
+            let size: (f64, f64) = page
+                .evaluate("[Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0), Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0)]")
+                .await
+                .map_err(internal)?
+                .into_value::<(f64, f64)>()
+                .map_err(internal)?;
+            let (width, height) = (size.0.max(1.0), size.1.max(1.0));
+            params = params.capture_beyond_viewport(true).clip(Viewport {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+                scale: fit_scale(width, height, dpr),
+            });
             label = "full page".into();
         }
         let bytes = self.screenshot_clean(&page, params.build()).await?;

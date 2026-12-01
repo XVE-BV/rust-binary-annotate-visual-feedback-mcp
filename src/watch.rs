@@ -52,6 +52,7 @@ pub fn watch(
     root: &Path,
 ) -> notify::Result<(RecommendedWatcher, mpsc::UnboundedReceiver<Vec<PathBuf>>)> {
     let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<PathBuf>();
+    let filter_root = root.to_path_buf();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(event) = res
             && matches!(
@@ -59,15 +60,18 @@ pub fn watch(
                 EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
             )
         {
+            // Filtered here, before the quiet period: a busy ignored folder
+            // (npm install, a cache) must not hold a reload back.
             for path in event.paths {
-                let _ = raw_tx.send(path);
+                if relevant(&filter_root, &path) {
+                    let _ = raw_tx.send(path);
+                }
             }
         }
     })?;
     watcher.watch(root, RecursiveMode::Recursive)?;
 
     let (batch_tx, batch_rx) = mpsc::unbounded_channel();
-    let root = root.to_path_buf();
     tokio::spawn(async move {
         while let Some(first) = raw_rx.recv().await {
             let mut batch = vec![first];
@@ -77,10 +81,9 @@ pub fn watch(
             {
                 batch.push(path);
             }
-            batch.retain(|p| relevant(&root, p));
             batch.sort();
             batch.dedup();
-            if !batch.is_empty() && batch_tx.send(batch).is_err() {
+            if batch_tx.send(batch).is_err() {
                 break;
             }
         }
