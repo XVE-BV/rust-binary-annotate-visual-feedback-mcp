@@ -269,7 +269,7 @@ impl Annotate {
         if a.undo_requested() {
             let how = match (&a.baseline, &a.after) {
                 (Some(before), Some(after)) => format!(
-                    " Your change is the difference between two git trees of the project: review it with `git diff {before} {after}`, revert it from the project root with `git diff {before} {after} | git apply -R`, and undo any database changes you made. Then call resolve_annotation again."
+                    " Your change is the difference between two git trees of the project: review it with `git diff {before} {after}`. From the project root, `git diff {before} {after} | git apply -R --check` tells whether it reverses cleanly; if so, run it without --check. If not, a later change touched the same files: revert only this change's lines by hand and keep the later work. Undo any database changes you made too. Then call resolve_annotation again."
                 ),
                 _ => " Revert the files and any database changes you made for it (your note in messages says what). Then call resolve_annotation again.".to_string(),
             };
