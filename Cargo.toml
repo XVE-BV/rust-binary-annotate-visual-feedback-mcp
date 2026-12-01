@@ -18,6 +18,7 @@ schemars = "1"
 base64 = "0.22"
 dirs = "6"
 anyhow = "1"
+notify = "9"
 
 [profile.release]
 strip = true

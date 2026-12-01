@@ -21,6 +21,8 @@ allow = [
     "ISC",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    # Boost: permissive, no attribution needed in binaries (xxhash-rust, via notify).
+    "BSL-1.0",
     # Permissive data license (webpki-roots CA bundle), no copyleft.
     "CDLA-Permissive-2.0",
     # Public-domain dedication.

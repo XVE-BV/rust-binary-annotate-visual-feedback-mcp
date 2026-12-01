@@ -40,10 +40,19 @@ Ask Claude something like "open https://my-site.test in annotate and wait for my
 | Alt+arrows, in the prompt box | Move the selection to the parent, a child or a sibling |
 | Ctrl+Enter or ➤ | Send to Claude |
 | 🗑 (twice) | Delete all annotations on this page |
+| ⟳ | Turn live reload on or off |
+| Click a pin | Open its panel: screenshot, request, where it lives in the code, and the conversation with Claude. ← → step through the page's pins |
+| **✓ Looks good** / **↶ Undo**, in the panel | Accept a done change, or ask Claude to revert it |
 
-Pins mark each annotation: blue is open, amber means Claude is working on it, green is done. They come back after a reload.
+Pin colours: blue is open, amber means Claude is working on it, purple means Claude asked you something (answer in the panel), green is done and waiting for your check, grey is approved. Pins and an open panel come back after a reload.
 
-Claude picks annotations up as you send them (`wait_for_annotation`), makes the change, checks it with a screenshot, and marks the pin done.
+Claude picks annotations up as you send them (`wait_for_annotation`), makes the change, checks it with a screenshot, and marks the pin done. A reply or an Undo from the panel goes back to Claude the same way, with the whole thread.
+
+Live reload: while the window is open, the server watches the project. A CSS change swaps the stylesheets in place; any other code change (PHP, Blade, Twig, JS, templates) reloads the page. It waits while you are typing a prompt or reply. Dependency folders, caches, uploads and Laravel's `storage/` are ignored.
+
+Undo: when Claude picks a pin up and when it marks it done, the server records the project's files as git trees (in a throwaway index; your staging area and history are untouched). On Undo, Claude gets the exact diff of its change to revert, and reverts database changes itself. Outside a git repository it reverts from its own notes.
+
+Ping: `annotate wait` exits as soon as an annotation is open (new, a reply or an Undo), or with exit code 2 after `--timeout` seconds (default 3600). Run in the background, it tells Claude to look. `status` shows the full command for this project.
 
 The window keeps its own browser profile, so you log in to a site's admin once.
 
@@ -52,15 +61,17 @@ The window keeps its own browser profile, so you log in to a site's admin once.
 | Tool | What it does |
 |---|---|
 | `open_page` | Opens a URL in the annotate window, launching it on first use |
-| `wait_for_annotation` | Waits for the next annotation and returns it in full, marked in progress |
+| `wait_for_annotation` | Waits for the next annotation, reply or Undo and returns it in full, marked in progress |
 | `list_annotations`, `get_annotation` | Lists, or reads one with its image |
-| `resolve_annotation` | Marks one done, with a note |
+| `reply_annotation` | Posts in a pin's thread; as a question, the pin turns purple until the user answers |
+| `resolve_annotation` | Marks one done, with a note; the user then approves or asks for an Undo |
 | `delete_annotation`, `clear_annotations` | Deletes one, or in bulk by page and/or status |
 | `screenshot` | WebP of an element, the visible page or the full page, without the overlay |
 | `inspect` | HTML, box, styles and source hints of any element |
 | `highlight` | Points an element out to the user ("this one?") |
 | `set_viewport` | Mobile, tablet or desktop size, or a custom one |
-| `reload_page`, `status` | Reload after a change; where things are stored and what's open |
+| `reload_page`, `live_reload` | Reload after a change; turn live reload on or off |
+| `status` | Where things are stored, what's open, counts per status, the `annotate wait` command |
 
 ## Storage
 
