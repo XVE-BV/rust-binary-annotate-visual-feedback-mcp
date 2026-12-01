@@ -1,0 +1,12 @@
+{
+  "name": "annotate-dev",
+  "owner": { "name": "XVE" },
+  "metadata": { "description": "Local development marketplace: build the binary, copy it into plugin/bin/, then add this folder as a marketplace. Users install from XVE-BV/claude-marketplace instead." },
+  "plugins": [
+    {
+      "name": "annotate",
+      "source": "./plugin",
+      "description": "Visual feedback for Claude Code (local build)."
+    }
+  ]
+}

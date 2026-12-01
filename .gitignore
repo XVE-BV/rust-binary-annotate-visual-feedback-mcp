@@ -1,0 +1,5 @@
+/target
+/.annotate/
+# Binaries are built by the release workflow and published on the dist branch.
+/plugin/bin/annotate.exe
+/plugin/bin/annotate-*

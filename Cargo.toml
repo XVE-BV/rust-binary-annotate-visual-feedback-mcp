@@ -1,0 +1,24 @@
+[package]
+name = "annotate"
+version = "0.1.0"
+edition = "2024"
+description = "Visual feedback for Claude Code: draw on a web page, type a prompt, Claude gets it over MCP with a screenshot and source hints."
+license = "MIT"
+repository = "https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp"
+publish = false
+
+[dependencies]
+rmcp = { version = "3.12", features = ["server", "macros", "transport-io"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "sync", "time", "fs"] }
+chromiumoxide = "0.9.1"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+base64 = "0.22"
+dirs = "6"
+anyhow = "1"
+
+[profile.release]
+strip = true
+lto = "thin"
