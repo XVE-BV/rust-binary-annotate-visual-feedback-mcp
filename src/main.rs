@@ -1,14 +1,26 @@
 //! annotate: an MCP server (stdio) that opens a Chrome/Edge window with an
 //! overlay. The user drags a rectangle (or clicks an element) and types a
-//! prompt; Claude Code reads the annotations, with a WebP crop, over MCP, and
-//! can inspect, screenshot, highlight and resize the page to check its work.
+//! prompt; Claude Code reads the annotations, with a WebP crop, over MCP, can
+//! talk back per pin, and can inspect, screenshot, highlight and resize the
+//! page to check its work. Code changes in the project reload the page live.
 //! stdout carries JSON-RPC only, so all diagnostics go to stderr.
 //!
 //! Storage: annotations in `<project>/.annotate/` (the directory Claude Code
 //! starts the server in, or $ANNOTATE_DIR); the browser profile, with its
 //! logins, is shared across projects in the user's local data directory.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+mod model;
+mod snapshot;
+mod watch;
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use chromiumoxide::{
@@ -26,6 +38,7 @@ use chromiumoxide::{
     page::ScreenshotParams,
 };
 use futures::StreamExt;
+use model::{Annotation, Message, Payload, Rect, page_key, where_from};
 use rmcp::{
     ErrorData, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
@@ -33,7 +46,7 @@ use rmcp::{
     tool, tool_handler, tool_router,
     transport::stdio,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify};
 
@@ -44,85 +57,29 @@ const WORLD: &str = "annotate";
 const BINDING: &str = "__annotate";
 /// Sent to the opened site so it can add source hints (see the WordPress mu-plugin).
 const COOKIE: &str = "annotate";
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Rect {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Annotation {
-    id: String,
-    created: u64,
-    /// "open" (new), "doing" (Claude picked it up) or "done".
-    status: String,
-    url: String,
-    title: String,
-    prompt: String,
-    /// "area" (dragged rectangle) or "element" (clicked).
-    mode: String,
-    /// Rectangle in viewport CSS pixels, as drawn.
-    rect: Rect,
-    scroll_x: f64,
-    scroll_y: f64,
-    viewport_width: f64,
-    viewport_height: f64,
-    device_pixel_ratio: f64,
-    selector: String,
-    html: String,
-    text: String,
-    /// Source hints the site put in data-annotate-* attributes, nearest first,
-    /// plus the page-level context (template, theme, post).
-    #[serde(default)]
-    source: Value,
-    /// Key computed styles of the selected element.
-    #[serde(default)]
-    styles: Value,
-    image: Option<String>,
-    resolution: Option<String>,
-}
-
-/// What the overlay sends through the binding.
-#[derive(Deserialize)]
-struct Payload {
-    #[serde(rename = "ref")]
-    client_ref: String,
-    url: String,
-    title: String,
-    prompt: String,
-    mode: String,
-    rect: Rect,
-    scroll_x: f64,
-    scroll_y: f64,
-    viewport_width: f64,
-    viewport_height: f64,
-    device_pixel_ratio: f64,
-    selector: String,
-    html: String,
-    text: String,
-    #[serde(default)]
-    source: Value,
-    #[serde(default)]
-    styles: Value,
-}
+/// Re-requests every stylesheet, so CSS changes show without a reload.
+const CSS_SWAP_JS: &str = "(() => { const v = Date.now(); for (const l of document.querySelectorAll('link[rel=\"stylesheet\"]')) { const u = new URL(l.href); u.searchParams.set('annotate-v', v); l.href = u.href; } })()";
 
 struct Session {
     _browser: Browser,
     page: Page,
+    /// Dropping it stops live reload.
+    _watcher: Option<notify::RecommendedWatcher>,
 }
 
 #[derive(Clone)]
 struct Annotate {
     session: Arc<Mutex<Option<Session>>>,
+    /// Project folder: watched for live reload.
+    root: PathBuf,
     /// Annotation JSON and WebP files.
     store: PathBuf,
     /// Browser profile (logins), shared by every project.
     profile: PathBuf,
-    /// Wakes wait_for_annotation when a new annotation arrives.
+    /// Wakes wait_for_annotation when a new annotation or reply arrives.
     arrived: Arc<Notify>,
+    /// Live reload on code changes (the ⟳ button / live_reload tool).
+    live: Arc<AtomicBool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -139,7 +96,7 @@ struct WaitArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct ListArgs {
-    /// "open" (default), "doing", "done" or "all"
+    /// "open" (default), "doing", "waiting", "done", "approved" or "all"
     status: Option<String>,
 }
 
@@ -153,15 +110,25 @@ struct IdArgs {
 struct ResolveArgs {
     /// Annotation id
     id: String,
-    /// What was changed, shown to the user
+    /// What was changed, shown to the user in the pin's thread
     note: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ReplyArgs {
+    /// Annotation id
+    id: String,
+    /// Shown to the user in the pin's thread
+    message: String,
+    /// True when you need an answer: the pin turns purple until the user replies
+    question: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct ClearArgs {
     /// Only annotations on this page
     url: Option<String>,
-    /// Only annotations with this status: "open", "doing" or "done"
+    /// Only annotations with this status: "open", "doing", "waiting", "done" or "approved"
     status: Option<String>,
 }
 
@@ -197,6 +164,12 @@ struct ViewportArgs {
     height: Option<i64>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct LiveArgs {
+    /// true to reload the page on code changes, false to stop; omit to just see the setting
+    on: Option<bool>,
+}
+
 fn internal(e: impl std::fmt::Display) -> ErrorData {
     ErrorData::internal_error(e.to_string(), None)
 }
@@ -210,22 +183,6 @@ fn now_millis() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-/// Pages are matched without their #fragment.
-fn page_key(url: &str) -> &str {
-    url.split('#').next().unwrap_or(url)
-}
-
-/// The most specific source hint: the nearest data-annotate-source, else the page template.
-fn where_from(source: &Value) -> Option<String> {
-    source["chain"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find_map(|hint| hint["source"].as_str())
-        .or_else(|| source["page"]["template_source"].as_str())
-        .map(str::to_owned)
 }
 
 fn browser_executable() -> Option<PathBuf> {
@@ -252,9 +209,10 @@ fn browser_executable() -> Option<PathBuf> {
 
 impl Annotate {
     fn new() -> anyhow::Result<Self> {
+        let root = std::env::current_dir()?;
         let store = match std::env::var_os("ANNOTATE_DIR") {
             Some(dir) => PathBuf::from(dir),
-            None => std::env::current_dir()?.join(".annotate"),
+            None => root.join(".annotate"),
         };
         std::fs::create_dir_all(&store)?;
         let profile = dirs::data_local_dir()
@@ -263,9 +221,11 @@ impl Annotate {
             .join("profile");
         Ok(Self {
             session: Arc::new(Mutex::new(None)),
+            root,
             store,
             profile,
             arrived: Arc::new(Notify::new()),
+            live: Arc::new(AtomicBool::new(true)),
         })
     }
 
@@ -285,23 +245,52 @@ impl Annotate {
 
     /// All annotations, oldest first.
     fn all(&self) -> Vec<Annotation> {
-        let mut list: Vec<Annotation> = std::fs::read_dir(&self.store)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-            .filter_map(|raw| serde_json::from_str(&raw).ok())
-            .collect();
-        list.sort_by_key(|a| a.created);
-        list
+        model::load_all(&self.store)
     }
 
-    /// Full annotation as text, plus its image.
+    /// Deletes an annotation's JSON and image.
+    fn remove(&self, a: &Annotation) {
+        let _ = std::fs::remove_file(self.store.join(format!("{}.json", a.id)));
+        if let Some(image) = &a.image {
+            let _ = std::fs::remove_file(self.store.join(image));
+        }
+    }
+
+    /// Deletes every annotation matching `pick`; returns how many.
+    fn remove_where(&self, pick: impl Fn(&Annotation) -> bool) -> usize {
+        let doomed: Vec<Annotation> = self.all().into_iter().filter(|a| pick(a)).collect();
+        doomed.iter().for_each(|a| self.remove(a));
+        doomed.len()
+    }
+
+    /// Full annotation as text, plus its image. A user reply is called out first.
     fn content(&self, a: &Annotation) -> Result<Vec<ContentBlock>, ErrorData> {
-        let mut content = vec![ContentBlock::text(
+        let mut content = Vec::new();
+        if a.undo_requested() {
+            let how = match (&a.baseline, &a.after) {
+                (Some(before), Some(after)) => format!(
+                    " Your change is the difference between two git trees of the project: review it with `git diff {before} {after}`, revert it from the project root with `git diff {before} {after} | git apply -R`, and undo any database changes you made. Then call resolve_annotation again."
+                ),
+                _ => " Revert the files and any database changes you made for it (your note in messages says what). Then call resolve_annotation again.".to_string(),
+            };
+            content.push(ContentBlock::text(format!(
+                "Undo requested on {}: the user wants your change reverted.{how}",
+                a.id
+            )));
+        } else if a.is_follow_up() {
+            let reply = a
+                .messages
+                .last()
+                .map(|m| m.text.as_str())
+                .unwrap_or_default();
+            content.push(ContentBlock::text(format!(
+                "Follow-up on {}: the user replied \"{reply}\". The whole thread is in messages.",
+                a.id
+            )));
+        }
+        content.push(ContentBlock::text(
             serde_json::to_string_pretty(a).map_err(internal)?,
-        )];
+        ));
         if let Some(image) = &a.image
             && let Ok(bytes) = std::fs::read(self.store.join(image))
         {
@@ -338,6 +327,12 @@ impl Annotate {
         Ok(())
     }
 
+    /// A short notice above the dock, e.g. "Updated: style.css".
+    async fn toast(page: &Page, message: &str) {
+        let value = json!({ "text": message, "at": now_millis() }).to_string();
+        let _ = Self::signal(page, "toast", Some(&value)).await;
+    }
+
     async fn inspect_on(page: &Page, selector: &str) -> Result<Option<Value>, ErrorData> {
         let js = format!(
             "({INSPECT_JS})({})",
@@ -350,8 +345,9 @@ impl Annotate {
             .map_err(internal)
     }
 
-    /// Hands the overlay the pins for the page it shows (it renders them from this attribute).
-    async fn push_pins(&self, page: &Page) {
+    /// Hands the overlay what it shows for this page: pins (with their threads)
+    /// and whether live reload is on.
+    async fn push_state(&self, page: &Page) {
         let url = page.url().await.ok().flatten().unwrap_or_default();
         let pins: Vec<Value> = self
             .all()
@@ -362,7 +358,8 @@ impl Annotate {
                 json!({
                     "id": a.id, "n": i + 1, "status": a.status, "prompt": a.prompt, "mode": a.mode,
                     "selector": a.selector, "x": a.rect.x + a.scroll_x, "y": a.rect.y + a.scroll_y,
-                    "width": a.rect.width, "height": a.rect.height,
+                    "width": a.rect.width, "height": a.rect.height, "messages": a.messages,
+                    "where": where_from(&a.source),
                 })
             })
             .collect();
@@ -372,22 +369,38 @@ impl Annotate {
         if let Err(e) = Self::signal(page, "pins", Some(&attr)).await {
             eprintln!("annotate: pin update failed: {}", e.message);
         }
+        let live = if self.live.load(Ordering::Relaxed) {
+            "1"
+        } else {
+            "0"
+        };
+        let _ = Self::signal(page, "live", Some(live)).await;
     }
 
     async fn push_current(&self) {
         if let Ok(page) = self.current().await {
-            self.push_pins(&page).await;
+            self.push_state(&page).await;
         }
     }
 
     /// Marks an open annotation as picked up ("doing") and returns it in full.
     async fn claim(&self, mut a: Annotation) -> Result<CallToolResult, ErrorData> {
+        let content = self.content(&a)?;
         if a.status == "open" {
             a.status = "doing".into();
+            // The project as it was before Claude's change, for an undo. Kept from
+            // the first pickup: follow-ups and undos compare against the original.
+            if a.baseline.is_none() {
+                let root = self.root.clone();
+                a.baseline = tokio::task::spawn_blocking(move || snapshot::tree(&root))
+                    .await
+                    .ok()
+                    .flatten();
+            }
             self.save(&a)?;
             self.push_current().await;
         }
-        Ok(CallToolResult::success(self.content(&a)?))
+        Ok(CallToolResult::success(content))
     }
 
     /// Screenshot with the overlay hidden, so pins don't end up in the picture.
@@ -454,7 +467,7 @@ impl Annotate {
             }
         });
 
-        // Every page load: show that page's pins again.
+        // Every page load: show that page's pins and the live-reload state again.
         let mut loads = page
             .event_listener::<EventLoadEventFired>()
             .await
@@ -462,42 +475,138 @@ impl Annotate {
         let (this, p) = (self.clone(), page.clone());
         tokio::spawn(async move {
             while loads.next().await.is_some() {
-                this.push_pins(&p).await;
+                this.push_state(&p).await;
             }
         });
+
+        // Live reload. A watcher that can't start only costs live reload.
+        let watcher = match watch::watch(&self.root) {
+            Ok((watcher, mut batches)) => {
+                let (this, p) = (self.clone(), page.clone());
+                tokio::spawn(async move {
+                    while let Some(changed) = batches.recv().await {
+                        this.on_files_changed(&p, changed).await;
+                    }
+                });
+                Some(watcher)
+            }
+            Err(e) => {
+                eprintln!("annotate: live reload unavailable: {e}");
+                None
+            }
+        };
 
         *guard = Some(Session {
             _browser: browser,
             page: page.clone(),
+            _watcher: watcher,
         });
         Ok(page)
     }
 
-    /// Messages from the overlay: a new annotation, or "clear" from the trash button.
+    /// Code changed: swap stylesheets for CSS-only changes, reload otherwise.
+    /// Waits while the user is typing a prompt or reply, so nothing is lost.
+    async fn on_files_changed(&self, page: &Page, changed: Vec<PathBuf>) {
+        if !self.live.load(Ordering::Relaxed) {
+            return;
+        }
+        for _ in 0..240 {
+            let busy = page
+                .evaluate("document.documentElement.hasAttribute('data-annotate-busy')")
+                .await
+                .ok()
+                .and_then(|r| r.into_value::<bool>().ok())
+                .unwrap_or(false);
+            if !busy {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let mut names: Vec<String> = changed
+            .iter()
+            .filter_map(|p| p.file_name()?.to_str().map(str::to_owned))
+            .collect();
+        names.dedup();
+        let more = names.len().saturating_sub(3);
+        names.truncate(3);
+        let label = if more > 0 {
+            format!("{} and {more} more", names.join(", "))
+        } else {
+            names.join(", ")
+        };
+        if changed.iter().all(|p| watch::is_css(p)) {
+            let _ = page.evaluate(CSS_SWAP_JS).await;
+        } else if let Err(e) = page.reload().await {
+            eprintln!("annotate: reload failed: {e}");
+            return;
+        }
+        Self::toast(page, &format!("Updated: {label}")).await;
+    }
+
+    /// Messages from the overlay: a new annotation, a reply in a pin's thread,
+    /// the live-reload switch, or "clear" from the trash button.
     async fn on_binding(&self, page: &Page, raw: &str) -> anyhow::Result<()> {
         let msg: Value = serde_json::from_str(raw)?;
-        if msg["type"] == "clear" {
-            let url = msg["url"].as_str().unwrap_or_default();
-            self.remove_where(|a| page_key(&a.url) == page_key(url));
-            self.push_pins(page).await;
-            return Ok(());
+        match msg["type"].as_str() {
+            Some("clear") => {
+                let url = msg["url"].as_str().unwrap_or_default();
+                self.remove_where(|a| page_key(&a.url) == page_key(url));
+                self.push_state(page).await;
+            }
+            Some("image") => {
+                // The side panel shows the annotation's screenshot; sent on demand
+                // because a few hundred KB per pin would make every pin update heavy.
+                let a = self
+                    .load(msg["id"].as_str().unwrap_or_default())
+                    .map_err(|e| anyhow::anyhow!(e.message))?;
+                if let Some(image) = &a.image {
+                    let bytes = tokio::fs::read(self.store.join(image)).await?;
+                    let value = json!({ "id": a.id, "src": format!("data:image/webp;base64,{}", B64.encode(bytes)) });
+                    Self::signal(page, "image", Some(&value.to_string()))
+                        .await
+                        .map_err(|e| anyhow::anyhow!(e.message))?;
+                }
+            }
+            Some("live") => {
+                self.live
+                    .store(msg["on"].as_bool().unwrap_or(true), Ordering::Relaxed);
+                self.push_state(page).await;
+            }
+            Some("reply") | Some("undo") => {
+                let id = msg["id"].as_str().unwrap_or_default();
+                let undo = msg["type"] == "undo";
+                let reply = if undo {
+                    "Undo this change, please."
+                } else {
+                    msg["text"].as_str().unwrap_or_default().trim()
+                };
+                if !reply.is_empty() {
+                    let mut a = self.load(id).map_err(|e| anyhow::anyhow!(e.message))?;
+                    let mut message = Message::new("user", reply, now_millis());
+                    if undo {
+                        message = message.action("undo");
+                    }
+                    a.messages.push(message);
+                    // Back in Claude's queue as a follow-up.
+                    a.status = "open".into();
+                    self.save(&a).map_err(|e| anyhow::anyhow!(e.message))?;
+                    self.push_state(page).await;
+                    self.arrived.notify_waiters();
+                }
+            }
+            Some("approve") => {
+                let mut a = self
+                    .load(msg["id"].as_str().unwrap_or_default())
+                    .map_err(|e| anyhow::anyhow!(e.message))?;
+                a.messages
+                    .push(Message::new("user", "Looks good.", now_millis()).action("approve"));
+                a.status = "approved".into();
+                self.save(&a).map_err(|e| anyhow::anyhow!(e.message))?;
+                self.push_state(page).await;
+            }
+            _ => self.capture(page, raw).await?,
         }
-        self.capture(page, raw).await
-    }
-
-    /// Deletes an annotation's JSON and image.
-    fn remove(&self, a: &Annotation) {
-        let _ = std::fs::remove_file(self.store.join(format!("{}.json", a.id)));
-        if let Some(image) = &a.image {
-            let _ = std::fs::remove_file(self.store.join(image));
-        }
-    }
-
-    /// Deletes every annotation matching `pick`; returns how many.
-    fn remove_where(&self, pick: impl Fn(&Annotation) -> bool) -> usize {
-        let doomed: Vec<Annotation> = self.all().into_iter().filter(|a| pick(a)).collect();
-        doomed.iter().for_each(|a| self.remove(a));
-        doomed.len()
+        Ok(())
     }
 
     async fn capture(&self, page: &Page, raw: &str) -> anyhow::Result<()> {
@@ -544,9 +653,12 @@ impl Annotate {
             styles: p.styles,
             image: Some(image),
             resolution: None,
+            messages: Vec::new(),
+            baseline: None,
+            after: None,
         };
         self.save(&a).map_err(|e| anyhow::anyhow!(e.message))?;
-        self.push_pins(page).await;
+        self.push_state(page).await;
         // The overlay hid itself for the screenshot; this tells it to come back.
         Self::signal(page, "ack", Some(&p.client_ref))
             .await
@@ -559,7 +671,7 @@ impl Annotate {
 #[tool_router]
 impl Annotate {
     #[tool(
-        description = "Opens a page in the annotate browser window (Chrome/Edge with its own profile; launched on first use). There the user clicks Annotate or presses Alt+A, drags a rectangle or clicks an element, and types what to change. Then call wait_for_annotation."
+        description = "Opens a page in the annotate browser window (Chrome/Edge with its own profile; launched on first use). There the user clicks Annotate or presses Alt+A, drags a rectangle or clicks an element, and types what to change. Then call wait_for_annotation. Code changes in the project reload the page live."
     )]
     async fn open_page(
         &self,
@@ -585,7 +697,7 @@ impl Annotate {
     }
 
     #[tool(
-        description = "Waits until the user sends an annotation from the annotate window, then returns the oldest open one in full (prompt, page, selector, HTML, source hints, styles, image of the area) and marks it as being worked on (its pin turns amber). Returns immediately when one is already waiting. After making the change, call resolve_annotation, then call this again for the next one."
+        description = "Waits until the user sends an annotation, or replies in a pin's thread, then returns the oldest open one in full (prompt, conversation, page, selector, HTML, source hints, styles, image of the area) and marks it as being worked on (amber pin). Returns immediately when one is already waiting. Use reply_annotation to say what you're doing or to ask something; after the change, call resolve_annotation, then call this again for the next one."
     )]
     async fn wait_for_annotation(
         &self,
@@ -608,7 +720,7 @@ impl Annotate {
     }
 
     #[tool(
-        description = "Lists annotations: id, status, page, prompt, CSS selector and the most specific source hint. Defaults to open ones."
+        description = "Lists annotations: id, status, page, prompt, CSS selector, the most specific source hint and the number of messages. Defaults to open ones."
     )]
     async fn list_annotations(
         &self,
@@ -619,13 +731,16 @@ impl Annotate {
             .all()
             .into_iter()
             .filter(|a| want == "all" || a.status == want)
-            .map(|a| json!({ "id": a.id, "status": a.status, "url": a.url, "prompt": a.prompt, "selector": a.selector, "source": where_from(&a.source) }))
+            .map(|a| {
+                json!({ "id": a.id, "status": a.status, "url": a.url, "prompt": a.prompt, "selector": a.selector,
+                        "source": where_from(&a.source), "messages": a.messages.len() })
+            })
             .collect();
         Ok(text(serde_json::to_string_pretty(&rows).map_err(internal)?))
     }
 
     #[tool(
-        description = "Returns one annotation in full - prompt, page URL, rectangle, viewport, CSS selector, HTML and text of the selected element, source hints, computed styles - plus a WebP image of the selected area as the user saw it. Marks an open one as being worked on."
+        description = "Returns one annotation in full - prompt, conversation, page URL, rectangle, viewport, CSS selector, HTML and text of the selected element, source hints, computed styles - plus a WebP image of the selected area as the user saw it. Marks an open one as being worked on."
     )]
     async fn get_annotation(
         &self,
@@ -636,7 +751,33 @@ impl Annotate {
     }
 
     #[tool(
-        description = "Marks an annotation as done after the change is made; its pin turns green in the annotate window."
+        description = "Writes to the user in an annotation's thread (they see it when they open the pin): what you're doing, or a question. With question=true the pin turns purple until the user answers; the answer comes back through wait_for_annotation as a follow-up."
+    )]
+    async fn reply_annotation(
+        &self,
+        Parameters(args): Parameters<ReplyArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mut a = self.load(&args.id)?;
+        a.messages
+            .push(Message::new("claude", args.message, now_millis()));
+        let question = args.question.unwrap_or(false);
+        if question {
+            a.status = "waiting".into();
+        }
+        self.save(&a)?;
+        self.push_current().await;
+        Ok(text(if question {
+            format!(
+                "Asked on {}; call wait_for_annotation for the answer.",
+                a.id
+            )
+        } else {
+            format!("Message added to {}.", a.id)
+        }))
+    }
+
+    #[tool(
+        description = "Marks an annotation as done after the change is made; its pin turns green and the note appears in its thread. The user then accepts it (approved) or presses Undo, which comes back through wait_for_annotation with how to revert."
     )]
     async fn resolve_annotation(
         &self,
@@ -644,6 +785,16 @@ impl Annotate {
     ) -> Result<CallToolResult, ErrorData> {
         let mut a = self.load(&args.id)?;
         a.status = "done".into();
+        // The project after Claude's change: with the baseline, the exact diff to undo.
+        let root = self.root.clone();
+        a.after = tokio::task::spawn_blocking(move || snapshot::tree(&root))
+            .await
+            .ok()
+            .flatten();
+        if let Some(note) = &args.note {
+            a.messages
+                .push(Message::new("claude", note.clone(), now_millis()));
+        }
         a.resolution = args.note;
         self.save(&a)?;
         self.push_current().await;
@@ -676,6 +827,24 @@ impl Annotate {
         });
         self.push_current().await;
         Ok(text(format!("Deleted {n} annotation(s).")))
+    }
+
+    #[tool(
+        description = "Turns live reload on or off, or reports it: on code changes in the project, CSS is swapped in place and other files reload the page. Same as the ⟳ button in the annotate window."
+    )]
+    async fn live_reload(
+        &self,
+        Parameters(args): Parameters<LiveArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Some(on) = args.on {
+            self.live.store(on, Ordering::Relaxed);
+            self.push_current().await;
+        }
+        let on = self.live.load(Ordering::Relaxed);
+        Ok(text(format!(
+            "Live reload is {}.",
+            if on { "on" } else { "off" }
+        )))
     }
 
     #[tool(
@@ -804,7 +973,7 @@ impl Annotate {
     }
 
     #[tool(
-        description = "Shows where annotations are stored, whether the annotate window is open and on which page, and how many annotations are open, in progress and done."
+        description = "Shows where annotations are stored, whether the annotate window is open and on which page, whether live reload is on, and how many annotations are open, in progress, waiting for the user and done."
     )]
     async fn status(&self) -> Result<CallToolResult, ErrorData> {
         let all = self.all();
@@ -815,8 +984,10 @@ impl Annotate {
         };
         Ok(text(
             serde_json::to_string_pretty(&json!({
-                "storage": self.store, "browser_profile": self.profile, "window_open": page.is_some(), "page": page,
-                "annotations": { "open": count("open"), "doing": count("doing"), "done": count("done") },
+                "storage": self.store, "watching": self.root, "browser_profile": self.profile,
+                "window_open": page.is_some(), "page": page, "live_reload": self.live.load(Ordering::Relaxed),
+                "annotations": { "open": count("open"), "doing": count("doing"), "waiting": count("waiting"), "done": count("done"), "approved": count("approved") },
+                "ping_command": ping_command(&self.store),
                 "version": env!("CARGO_PKG_VERSION"),
             }))
             .map_err(internal)?,
@@ -829,6 +1000,10 @@ impl ServerHandler for Annotate {}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("wait") {
+        return wait_cli(&args[2..]).await;
+    }
     let service = Annotate::new()?.serve(stdio()).await?;
     service.waiting().await?;
     // Give the browser handler a moment to close cleanly.
@@ -836,50 +1011,60 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The command Claude runs in the background to be pinged when the user sends
+/// something: `annotate wait` exits as soon as an annotation is open.
+fn ping_command(store: &std::path::Path) -> String {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("annotate"));
+    format!("\"{}\" wait --dir \"{}\"", exe.display(), store.display())
+}
 
-    #[test]
-    fn page_key_ignores_the_fragment() {
-        assert_eq!(
-            page_key("https://site.test/about/#team"),
-            "https://site.test/about/"
-        );
-        assert_eq!(page_key("https://site.test/"), "https://site.test/");
+/// `annotate wait [--dir <.annotate folder>] [--timeout <seconds>]`: blocks until
+/// an annotation is open (new, or the user replied or pressed Undo), prints one
+/// line about it and exits 0. Exits 2 after the timeout (default an hour).
+async fn wait_cli(args: &[String]) -> anyhow::Result<()> {
+    let (mut dir, mut timeout) = (None, 3600u64);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--dir" => dir = it.next().map(PathBuf::from),
+            "--timeout" => timeout = it.next().and_then(|t| t.parse().ok()).unwrap_or(timeout),
+            other => anyhow::bail!(
+                "unknown argument {other}; usage: annotate wait [--dir <.annotate folder>] [--timeout <seconds>]"
+            ),
+        }
     }
-
-    #[test]
-    fn where_from_prefers_the_nearest_source_hint() {
-        let source = json!({
-            "chain": [
-                { "block": "core/paragraph" },
-                { "block": "core/post-content", "source": "database: post 1 content" },
-                { "block": "core/template-part", "source": "parts/footer.html" }
-            ],
-            "page": { "template_source": "templates/home.html" }
-        });
-        assert_eq!(
-            where_from(&source).as_deref(),
-            Some("database: post 1 content")
-        );
-    }
-
-    #[test]
-    fn where_from_falls_back_to_the_page_template() {
-        let source = json!({ "chain": [{ "block": "core/group" }], "page": { "template_source": "templates/home.html" } });
-        assert_eq!(where_from(&source).as_deref(), Some("templates/home.html"));
-        assert_eq!(where_from(&Value::Null), None);
-    }
-
-    #[test]
-    fn annotations_from_older_versions_still_load() {
-        // Saved before source hints and styles existed: those fields default.
-        let raw = r#"{"id":"a-1","created":1,"status":"open","url":"https://x.test/","title":"t","prompt":"p",
-            "mode":"area","rect":{"x":0,"y":0,"width":10,"height":10},"scroll_x":0,"scroll_y":0,
-            "viewport_width":800,"viewport_height":600,"device_pixel_ratio":1,"selector":"body",
-            "html":"","text":"","image":null,"resolution":null}"#;
-        let a: Annotation = serde_json::from_str(raw).expect("old annotation parses");
-        assert!(a.source.is_null() && a.styles.is_null());
+    let dir = match dir {
+        Some(dir) => dir,
+        None => match std::env::var_os("ANNOTATE_DIR") {
+            Some(dir) => PathBuf::from(dir),
+            None => std::env::current_dir()?.join(".annotate"),
+        },
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
+    loop {
+        if let Some(a) = model::load_all(&dir)
+            .into_iter()
+            .find(|a| a.status == "open")
+        {
+            let what = if a.undo_requested() {
+                "undo requested on".to_string()
+            } else if a.is_follow_up() {
+                "reply on".to_string()
+            } else {
+                "new annotation".to_string()
+            };
+            let said = match a.messages.last() {
+                Some(m) if a.is_follow_up() => m.text.as_str(),
+                _ => a.prompt.as_str(),
+            };
+            println!("annotate: {what} {}: {said}", a.id);
+            println!("Call the annotate tool wait_for_annotation to pick it up.");
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            println!("annotate: nothing new within {timeout}s");
+            std::process::exit(2);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
