@@ -2,6 +2,14 @@
 
 All notable changes are listed here. The release workflow adds each release's notes automatically.
 
+## v0.3.3 - 2026-12-02
+
+### What's Changed
+
+* Read ticks in the panel; undo per stretch of work by @jonasvanderhaegen-xve in https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp/pull/13
+
+**Full Changelog**: https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp/compare/v0.3.2...v0.3.3
+
 ## v0.3.2 - 2026-12-02
 
 ### What's Changed
