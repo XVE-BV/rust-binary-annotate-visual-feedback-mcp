@@ -21,6 +21,10 @@ pub struct Message {
     /// What the user asked for with a button: "approve" or "undo".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    /// When an agent picked up the pin with this user message (ms): the
+    /// panel shows ✓ for a message that is saved, ✓✓ once it is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<u64>,
 }
 
 impl Message {
@@ -30,6 +34,7 @@ impl Message {
             text: text.into(),
             at,
             action: None,
+            read_at: None,
         }
     }
 

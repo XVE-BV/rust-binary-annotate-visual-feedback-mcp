@@ -565,6 +565,8 @@ impl Annotate {
                     "width": a.rect.width, "height": a.rect.height, "messages": a.messages,
                     "where": where_from(&a.source), "agent": a.agent, "links": links,
                     "image": a.image.is_some(),
+                    // The prompt is read once an agent has picked the pin up.
+                    "read": a.claimed_at.is_some() || a.status != "open",
                 })
             })
             .collect();
@@ -639,6 +641,12 @@ impl Annotate {
                         format!("{name} took this over from {old}, whose session stopped."),
                         now_millis(),
                     ));
+                }
+                // This pickup hands the agent the whole thread: the user's
+                // messages are read now (✓✓ in the panel).
+                let read = now_millis();
+                for m in a.messages.iter_mut().filter(|m| m.from == "user") {
+                    m.read_at.get_or_insert(read);
                 }
                 a.agent = Some(name);
                 true

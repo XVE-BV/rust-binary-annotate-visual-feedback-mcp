@@ -160,6 +160,12 @@
 			.msg small { display: block; font-size: 11px; opacity: .65; margin-bottom: 2px; }
 			.msg.claude { align-self: flex-start; background: #f0f6fc; }
 			.msg.user { align-self: flex-end; background: ${ACCENT}; color: #fff; }
+			.ticks { display: inline-flex; margin-left: 6px; vertical-align: 1px; }
+			.ticks svg { width: 16px; height: 11px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+			.msg .ticks { float: right; margin: 5px 0 -3px 10px; opacity: .6; }
+			.msg .ticks.read { opacity: 1; }
+			.prompt .ticks { color: #8c8f94; }
+			.prompt .ticks.read { color: ${ACCENT}; }
 			.empty { color: #646970; font-size: 13px; margin-top: 16px; }
 			.review { display: none; gap: 8px; padding: 10px 14px; border-top: 1px solid #f0f0f1; }
 			.review.show { display: flex; }
@@ -530,6 +536,13 @@
 			}, 180);
 		}
 
+		// ✓ the message is saved; ✓✓ an agent picked the pin up with it (read).
+		const ticks = (read) => {
+			const say = read ? 'Read by Claude' : 'Received';
+			return `<span class="ticks${read ? ' read' : ''}" role="img" title="${say}" aria-label="${say}"><svg viewBox="0 0 16 11">`
+				+ `<path d="M1.5 6l3 3.2L11 1.8"/>${read ? '<path d="M7.8 8.8l.4.4L14.7 1.8"/>' : ''}</svg></span>`;
+		};
+
 		function renderPanel() {
 			const p = pinList.find((x) => x.id === panelId);
 			if (!p) return;
@@ -539,6 +552,7 @@
 			chip.className = `chip ${p.status}`;
 			chip.textContent = status.label;
 			$('.prompt').textContent = p.prompt;
+			$('.prompt').insertAdjacentHTML('beforeend', ticks(p.read));
 			$('.where').textContent = p.where || p.selector;
 			$('.agent').textContent = p.agent || '';
 			// Linked pins on this page are buttons that open their panel.
@@ -557,7 +571,9 @@
 			else { shot.textContent = 'Loading screenshot…'; send({ type: 'image', id: p.id }); }
 			const msgs = p.messages || [];
 			$('.msgs').innerHTML = msgs.length
-				? msgs.map((m) => `<div class="msg ${m.from === 'user' ? 'user' : 'claude'}"><small>${m.from === 'user' ? 'You' : 'Claude'}</small>${{ undo: '↶ ', approve: '✓ ' }[m.action] || ''}${esc(m.text)}</div>`).join('')
+				? msgs.map((m) => `<div class="msg ${m.from === 'user' ? 'user' : 'claude'}"><small>${m.from === 'user' ? 'You' : 'Claude'}</small>${{ undo: '↶ ', approve: '✓ ' }[m.action] || ''}${esc(m.text)}`
+					// An approval asks nothing of Claude: no ticks.
+					+ `${m.from === 'user' && m.action !== 'approve' ? ticks(!!m.read_at) : ''}</div>`).join('')
 				: `<div class="empty">${p.status === 'open' ? 'Waiting for Claude to pick this up.' : 'No messages yet.'}</div>`;
 			replyText.placeholder = p.status === 'waiting' ? 'Answer Claude…' : 'Reply to Claude…';
 			// Done means "Claude thinks it's done": the user accepts it or asks for an undo.
