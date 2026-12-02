@@ -2,6 +2,15 @@
 
 All notable changes are listed here. The release workflow adds each release's notes automatically.
 
+## v0.3.1 - 2026-12-02
+
+### What's Changed
+
+* Point WordPress source hints at the Annotate Source Hints plugin by @jonasvanderhaegen-xve in https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp/pull/10
+* Open items: kernel locks, modal dialogs, named agents, CI; README rewrite; 0.3.1 by @jonasvanderhaegen-xve in https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp/pull/11
+
+**Full Changelog**: https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp/compare/v0.3.0...v0.3.1
+
 ## v0.3.0 - 2026-12-01
 
 ### What's Changed
