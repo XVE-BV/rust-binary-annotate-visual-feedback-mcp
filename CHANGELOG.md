@@ -2,6 +2,14 @@
 
 All notable changes are listed here. The release workflow adds each release's notes automatically.
 
+## v0.3.2 - 2026-12-02
+
+### What's Changed
+
+* Dock chat button with a count of the pins that need you; plugin renamed to frontend by @jonasvanderhaegen-xve in https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp/pull/12
+
+**Full Changelog**: https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp/compare/v0.3.1...v0.3.2
+
 ## v0.3.1 - 2026-12-02
 
 ### What's Changed
