@@ -5,8 +5,10 @@
 //! - `<id>.claim` says which agent has an annotation. It appears atomically
 //!   (hard link of a finished temp file), so of two agents racing for a pin
 //!   exactly one gets it, and nobody ever reads half a claim.
-//! - `<id>.lock` guards a read-modify-write of `<id>.json`, so a user reply
-//!   and an agent's resolve landing together don't lose either change.
+//! - `<id>.lock` carries an operating-system lock around a read-modify-write
+//!   of `<id>.json`, so a user reply and an agent's resolve landing together
+//!   don't lose either change. The kernel releases it when the holder exits,
+//!   even when it crashes, so there are no stale locks to clean up.
 //! - `agents/<pid>` is touched by each live server. A claim whose server has
 //!   stopped touching it is stale and can be taken over.
 
@@ -33,8 +35,8 @@ pub const BEAT_EVERY: Duration = Duration::from_secs(5);
 const STALE_AFTER: Duration = Duration::from_secs(20);
 /// The same in this server's own beats, so time the machine spent asleep never counts.
 const STALE_BEATS: u64 = 4;
-/// A lock older than this was left by a crashed process; a change takes milliseconds.
-const LOCK_EXPIRES: Duration = Duration::from_secs(10);
+/// How long to wait for a lock: holders keep it for milliseconds.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// Leftovers of killed servers (heartbeat, snapshot index) older than this are removed.
 const LEFTOVER_AFTER: Duration = Duration::from_secs(3600);
 
@@ -120,45 +122,55 @@ pub fn save(dir: &Path, a: &Annotation) -> io::Result<()> {
     retry(|| fs::rename(&tmp, &path))
 }
 
-/// Holds `<id>.lock` until dropped.
-struct Lock(PathBuf);
+/// Holds an operating-system lock on `<id>.lock` until dropped (flock on
+/// Unix, LockFileEx on Windows; also between two handles in one process).
+///
+/// The file itself is never deleted here: removing it while another process
+/// waits on it would let a third one create a fresh file, and the two would
+/// each hold a lock on a different file. Only deleting the annotation removes it.
+struct Lock(fs::File);
 
 impl Lock {
     fn acquire(dir: &Path, id: &str) -> io::Result<Self> {
         let path = file(dir, id, ".lock")?;
-        for _ in 0..250 {
-            match fs::OpenOptions::new()
+        let handle = retry(|| {
+            fs::OpenOptions::new()
+                .read(true)
                 .write(true)
-                .create_new(true)
+                .create(true)
+                .truncate(false)
                 .open(&path)
-            {
-                Ok(_) => return Ok(Self(path)),
-                // PermissionDenied: Windows, while the previous holder deletes it.
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    if age(&path).is_some_and(|age| age > LOCK_EXPIRES) {
-                        let _ = fs::remove_file(&path);
-                    } else {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
+        })?;
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match handle.try_lock() {
+                Ok(()) => return Ok(Self(handle)),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                Err(e) => return Err(e),
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{} stays locked", path.display()),
+                    ));
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e),
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("{} stays locked", path.display()),
-        ))
     }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        // Closing the handle releases it too; unlocking first doesn't wait for that.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Removes the lock file of a deleted annotation.
+pub fn forget_lock(dir: &Path, id: &str) {
+    if let Ok(path) = file(dir, id, ".lock") {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -372,6 +384,85 @@ mod tests {
             process,
             at: 1,
         }
+    }
+
+    fn annotation(id: &str, prompt: &str) -> Annotation {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "created": 1, "status": "open", "url": "u", "title": "t", "prompt": prompt,
+            "mode": "area", "rect": { "x": 0, "y": 0, "width": 1, "height": 1 }, "scroll_x": 0,
+            "scroll_y": 0, "viewport_width": 1, "viewport_height": 1, "device_pixel_ratio": 1,
+            "selector": "a", "html": "", "text": "", "image": null, "resolution": null
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn locked_updates_never_lose_a_change() {
+        // 16 threads, each with its own handle on the lock file, add one to a
+        // counter: any overlap of two holders loses an increment.
+        let dir = temp_store("counter");
+        save(&dir, &annotation("a-1", "0")).unwrap();
+        let start = Arc::new(Barrier::new(16));
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let (dir, start) = (dir.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    for _ in 0..10 {
+                        update(&dir, "a-1", |a| {
+                            let n: u32 = a.prompt.parse().unwrap();
+                            std::thread::yield_now();
+                            a.prompt = (n + 1).to_string();
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        assert_eq!(load(&dir, "a-1").unwrap().prompt, "160");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_killed_holder_releases_the_lock() {
+        // Run as the child below: take the lock and keep it until killed.
+        if let Some(dir) = std::env::var_os("ANNOTATE_TEST_HOLD_LOCK") {
+            let _lock = Lock::acquire(Path::new(&dir), "a-1").unwrap();
+            fs::write(Path::new(&dir).join("holding"), "1").unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+            return;
+        }
+        let dir = temp_store("killed");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::a_killed_holder_releases_the_lock",
+                "--test-threads=1",
+            ])
+            .env("ANNOTATE_TEST_HOLD_LOCK", &dir)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !dir.join("holding").exists() {
+            assert!(Instant::now() < deadline, "the child never took the lock");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let held = fs::File::open(dir.join("a-1.lock")).unwrap();
+        assert!(matches!(held.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        drop(held);
+        // Killed, no clean exit: the operating system lets go of the lock.
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let took = Instant::now();
+        drop(Lock::acquire(&dir, "a-1").unwrap());
+        assert!(
+            took.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            took.elapsed()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

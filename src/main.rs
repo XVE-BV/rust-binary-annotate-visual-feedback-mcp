@@ -351,6 +351,7 @@ impl Annotate {
             let _ = std::fs::remove_file(self.store.join(image));
         }
         store::release(&self.store, &a.id);
+        store::forget_lock(&self.store, &a.id);
     }
 
     /// Deletes every annotation matching `pick`; returns how many.
