@@ -111,7 +111,7 @@ A site can tell annotate where its HTML comes from, so Claude edits the right fi
 - `data-annotate-*` attributes on elements. annotate collects them from the selected element up to `<html>`, nearest first. Convention: `block`, `part`, `pattern`, `post`, and `source` (a project-relative path, or a description such as `database: post 12 content`).
 - Page-level JSON in `<script type="application/json" id="annotate-context">`, e.g. `{"template": "...", "template_source": "...", "theme": "..."}`.
 
-WordPress: [`local-annotate.php`](https://github.com/XVE-BV/wordpress-fresh-boilerplate/blob/main/public/wp-content/mu-plugins/local-annotate.php) in the WordPress boilerplate tags blocks with their template part, pattern file or post, and notices when a Site Editor copy in the database overrides the theme file. For Laravel and other stacks there is no ready adapter yet; `source-hints-skill` tells Claude how to add the hints to a project.
+WordPress: install [Annotate Source Hints](https://github.com/XVE-BV/wordpress-plugin-annotate-source-hints), as a plugin, a must-use file or with Composer. It tags blocks with their template part, pattern file or post, and notices when a Site Editor copy in the database overrides the theme file. The [WordPress boilerplate](https://github.com/XVE-BV/wordpress-fresh-boilerplate) installs it during setup. For Laravel and other stacks there is no ready adapter yet; `source-hints-skill` tells Claude how to add the hints to a project.
 
 ## Development
 

@@ -26,7 +26,12 @@ RULES FOR A HINT:
   no secrets, absolute paths or user data in hints
   the gate is checked at request time, never baked into a compiled or cached template
 
-WORDPRESS (block themes): one mu-plugin, about 100 lines
+WORDPRESS (block themes): install Annotate Source Hints, don't write it
+  plugin: github.com/XVE-BV/wordpress-plugin-annotate-source-hints (one file, gate built in)
+  ├─ no Composer ⇒ `wp plugin install https://github.com/XVE-BV/wordpress-plugin-annotate-source-hints/releases/latest/download/annotate-source-hints.zip --activate`, or the single file into wp-content/mu-plugins/
+  ├─ Composer ⇒ add the repo as a vcs repository, `composer require --dev xve-bv/annotate-source-hints`
+  ├─ needs WP_ENVIRONMENT_TYPE=local; paths are relative to the nearest folder above WordPress with .git, else set ANNOTATE_SOURCE_HINTS_ROOT
+  └─ what it does, for a classic theme or a custom variant:
   first lines: return unless wp_get_environment_type() is 'local' and $_COOKIE['annotate'] is set
   render_block filter + WP_HTML_Tag_Processor on the block's first tag:
   ├─ data-annotate-block = block name, unless already set (inner blocks render first, the innermost name wins)
