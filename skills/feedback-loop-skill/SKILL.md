@@ -47,7 +47,7 @@ FOLLOW-UP ("Follow-up on <id>"):
 
 UNDO ("Undo requested on <id>"):
   the text gives the route; follow it literally
-  ├─ diff route: `git diff <before> <after> | git apply -R --check` from the project root; clean ⇒ run it without --check
+  ├─ diff route: one `git diff <before> <after> | git apply -R --check` per stretch of work, newest first, from the project root; each clean ⇒ run it without --check, then the next
   ├─ check fails ⇒ later work touched those files: revert only this pin's lines by hand, keep the rest
   ├─ "Other pins were being worked on in the same time window" ⇒ never reverse the whole diff; per file, only this pin's lines
   ├─ "trees before and after your change are the same" ⇒ the change was outside git (nested repo, ignored path, database): revert from your note
