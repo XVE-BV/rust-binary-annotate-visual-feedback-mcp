@@ -41,6 +41,7 @@ A browser window opens on the page:
 | Ctrl+click, repeated (Cmd+click on macOS) | Step through the elements stacked under the cursor |
 | Alt+arrows, in the prompt box | Move the selection to the parent, a child or a sibling |
 | Ctrl+Enter or ➤ | Send to Claude |
+| 💬 with a count | The pins that need you: Claude asked you something, or finished a change for you to check. A click opens the first, questions first |
 | Click a pin | Open its panel: the screenshot, the request, where it lives in the code, the conversation. ← → step through the page's pins |
 | **✓ Looks good** / **↶ Undo** in the panel | Accept a finished change, or ask Claude to revert it |
 | ⟳ | Live reload on or off |

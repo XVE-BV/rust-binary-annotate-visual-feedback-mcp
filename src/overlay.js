@@ -91,7 +91,13 @@
 			.dock .icon { width: 42px; }
 			.dock .icon svg { width: 17px; height: 17px; fill: currentColor; }
 			.dock .live.off { color: rgba(255,255,255,.5); }
-			.dock .trash:disabled { cursor: default; color: rgba(255,255,255,.5); }
+			.dock .trash:disabled, .dock .chat:disabled { cursor: default; color: rgba(255,255,255,.5); }
+			.dock .chat { position: relative; }
+			/* On the pill's top edge, so the count shows even while the dock is sunk. */
+			.dock .count { position: absolute; top: -8px; right: 1px; display: none; min-width: 18px; height: 18px; padding: 0 5px;
+				border-radius: 999px; background: #d63638; color: #fff; font: 700 11px/18px system-ui, sans-serif; text-align: center;
+				box-shadow: 0 0 0 2px #272727; }
+			.dock .count.show { display: block; }
 			.tip { position: absolute; right: 0; bottom: calc(100% + 10px); display: none; white-space: nowrap; background: #272727;
 				border: 1px solid rgba(255,255,255,.12); color: #fff; font-size: 12px; padding: 5px 9px; border-radius: 6px;
 				box-shadow: 0 8px 24px rgba(0,0,0,.5); }
@@ -174,6 +180,7 @@
 		<div class="flash"><span></span></div>
 		<div class="dock">
 			<button class="fab" data-tip="Draw a box or click an element (Alt+A)">✎ Annotate</button>
+			<button class="icon chat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 4v-4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/></svg><span class="count" aria-hidden="true"></span></button>
 			<button class="icon live" aria-label="Live reload"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4a8 8 0 0 1 7.4 5H17v2h6V5h-2v2.4A10 10 0 0 0 2 12h2a8 8 0 0 1 8-8zm8 8a8 8 0 0 1-14.9 4H7v-2H1v6h2v-2.4A10 10 0 0 0 22 12h-2z"/></svg></button>
 			<button class="icon trash" aria-label="Delete the annotations on this page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6l1 2h4v2H4V5h4l1-2zM6 9h12l-1 12H7L6 9zm4 2v8h2v-8h-2zm4 0v8h2v-8h-2z"/></svg></button>
 			<div class="tip"></div>
@@ -212,7 +219,7 @@
 
 		const $ = (s) => root.querySelector(s);
 		const layer = $('.layer'), box = $('.box'), hover = $('.hover'), badge = $('.badge');
-		const fab = $('.fab'), live = $('.live'), trash = $('.trash'), tip = $('.tip'), toast = $('.toast'), dock = $('.dock');
+		const fab = $('.fab'), chat = $('.chat'), count = $('.chat .count'), live = $('.live'), trash = $('.trash'), tip = $('.tip'), toast = $('.toast'), dock = $('.dock');
 		const pop = $('.pop'), target = $('.target'), text = $('.pop textarea');
 		const panel = $('.panel'), body = $('.body'), replyText = $('.reply textarea');
 		let active = false, start = null, sel = null, cycle = null;
@@ -442,6 +449,7 @@
 			pinList = state.pins;
 			placePins();
 			updateTrash();
+			updateChat();
 			panelForPins();
 		}
 
@@ -577,10 +585,28 @@
 		replyText.addEventListener('input', updateBusy);
 		replyText.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) sendReply(); });
 
-		// ── Dock: annotate, live reload, trash ──────────────────────────────
+		// ── Dock: annotate, pins that need you, live reload, trash ──────────
 		function updateTrash() {
 			trash.disabled = pinList.length === 0;
 			trash.dataset.tip = pinList.length ? `Delete all ${plural(pinList.length)} on this page` : 'No annotations on this page';
+		}
+		// The pins that need you: Claude asked you something (purple) or finished
+		// a change for you to check (green). Questions first, then by number.
+		const needsYou = () => pinList
+			.filter((p) => p.status === 'waiting' || p.status === 'done')
+			.sort((a, b) => (a.status === 'waiting' ? 0 : 1) - (b.status === 'waiting' ? 0 : 1) || a.n - b.n);
+		function updateChat() {
+			const list = needsYou();
+			const asks = list.filter((p) => p.status === 'waiting').length;
+			const checks = list.length - asks;
+			count.textContent = list.length > 99 ? '99+' : String(list.length);
+			count.classList.toggle('show', list.length > 0);
+			chat.disabled = list.length === 0;
+			chat.dataset.tip = list.length === 0 ? 'Nothing needs you on this page'
+				: [asks && `${asks} question${asks === 1 ? '' : 's'} from Claude`, checks && `${checks} change${checks === 1 ? '' : 's'} to check`]
+					.filter(Boolean).join(', ') + ': click to open';
+			chat.setAttribute('aria-label', chat.dataset.tip);
+			if (!armed && chat.matches(':hover')) tip.textContent = chat.dataset.tip;
 		}
 		function updateLive() {
 			live.classList.toggle('off', !liveOn);
@@ -595,11 +621,12 @@
 			dock.classList.toggle('up', active);
 			tip.classList.remove('show');
 		}
-		for (const button of [fab, live, trash]) {
+		for (const button of [fab, chat, live, trash]) {
 			button.addEventListener('mouseenter', () => { if (!armed) { tip.textContent = button.dataset.tip; tip.classList.add('show'); } });
 			button.addEventListener('mouseleave', () => { if (!armed) tip.classList.remove('show'); });
 		}
 		fab.addEventListener('click', () => setActive(!active));
+		chat.addEventListener('click', () => { const first = needsYou()[0]; if (first) openPanel(first.id); });
 		live.addEventListener('click', () => send({ type: 'live', on: !liveOn }));
 		// Trash: deletes every annotation on this page. Two clicks, so a stray one does nothing.
 		trash.addEventListener('click', () => {
@@ -710,6 +737,7 @@
 		if ('live' in state) liveOn = state.live === true;
 		updateLive();
 		updateTrash();
+		updateChat();
 		renderPins();
 		// Keep the panel open across reloads (live reload), so Claude's reply shows up in place.
 		let reopen = null;
