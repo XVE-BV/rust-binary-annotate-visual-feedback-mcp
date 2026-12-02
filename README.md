@@ -18,18 +18,18 @@ It works on any site you can open in a browser: WordPress, Laravel, static HTML,
 
 ## Install
 
-In Claude Code:
+In Claude Code (the plugin is called `frontend`; annotate is its first tool):
 
 ```
 /plugin marketplace add XVE-BV/claude-marketplace
-/plugin install annotate@xve-claude-marketplace
+/plugin install frontend@xve-claude-marketplace
 ```
 
 You need Google Chrome or Microsoft Edge. Binaries are built for Windows x64, macOS (Apple silicon and Intel) and Linux (x64 and arm64). The Linux ones are static, so they also run on older distributions (tested on Debian 11).
 
 ## Use
 
-Type `/annotate https://my-site.test`, or ask in your own words ("open my-site.test in annotate"). The full name is `/annotate:annotate`; the short one works when no other command uses it. Without a URL, annotate keeps the page that is already open, or takes the project's local site from its docs.
+Type `/frontend:annotate https://my-site.test`, or ask in your own words ("open my-site.test in annotate"). Plain `/annotate` works too when no other command uses that name. Without a URL, annotate keeps the page that is already open, or takes the project's local site from its docs.
 
 A browser window opens on the page:
 
@@ -130,7 +130,7 @@ cargo build --release
 cp target/release/annotate.exe plugin/bin/                        # Windows
 cp target/release/annotate plugin/bin/annotate-darwin-arm64       # e.g. macOS on Apple silicon
 claude plugin marketplace add .            # this repo is a local marketplace (annotate-dev)
-claude plugin install annotate@annotate-dev
+claude plugin install frontend@annotate-dev
 ```
 
 After rebuilding, stop the running server (it locks the binary), copy again, and reconnect it with `/mcp`.
