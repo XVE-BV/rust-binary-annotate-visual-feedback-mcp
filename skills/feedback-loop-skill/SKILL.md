@@ -7,8 +7,8 @@ Working pins from the annotate window. The user points at things on a page; each
 
 START:
   open_page(url) → window opens; tell the user once: Alt+A, drag a box or click an element, type, Ctrl+Enter
-  status → ping_command: run it as a background shell command; it exits when a pin needs this session. Start it again after each pickup.
-  wait_for_annotation(agent=<short role name>) → oldest pin for this session, claimed (amber)
+  status → ping_command: run it as a background shell command, with `--agent <your name>` appended when you wait under a name; it exits when a pin needs you. Start it again after each pickup.
+  wait_for_annotation(agent=<short role name>) → oldest pin for this session, claimed (amber); a reply on another named agent's pin waits a minute for that agent
   └─ "No new annotation yet" ⇒ stop calling it in a loop; the ping tells you when to come back
 
 READ THE PIN (wait_for_annotation / get_annotation result):
