@@ -217,6 +217,34 @@ fn fit_scale(width: f64, height: f64, device_pixel_ratio: f64) -> f64 {
     (16_000.0 / (width.max(height) * device_pixel_ratio.max(1.0))).min(1.0)
 }
 
+const SAME_TREES: &str = " The project's git trees before and after your change are the same, so the change was outside what git tracks here (a nested repository, an ignored path, the database). Revert it from your note in messages. Then call resolve_annotation again.";
+
+/// How to undo a pin from its stretches of work: one diff each, newest first.
+fn undo_route(work: &[model::Work], alongside: &[&str]) -> String {
+    let stretches: Vec<&model::Work> = work.iter().filter(|w| w.before != w.after).collect();
+    if stretches.is_empty() {
+        return SAME_TREES.to_string();
+    }
+    let diffs: Vec<String> = stretches
+        .iter()
+        .rev()
+        .map(|w| format!("`git diff {} {} | git apply -R --check`", w.before, w.after))
+        .collect();
+    if !alongside.is_empty() {
+        return format!(
+            " Other pins were being worked on in the same time window ({}), so these diffs may contain that work too: don't reverse them as a whole. Review each (the same commands without `| git apply -R --check`) and revert only this pin's lines by hand, newest first: {}. Undo any database changes you made too. Then call resolve_annotation again.",
+            alongside.join(", "),
+            diffs.join(", then ")
+        );
+    }
+    format!(
+        " Your change is in {} stretch{} of work on this pin, each the difference between two git trees; whatever changed in the project between those stretches is in none of them. From the project root, newest first: {}. Run each without --check once its check passes. If a check fails, later work touched the same lines: revert those by hand and keep the later work. Undo any database changes you made too. Then call resolve_annotation again.",
+        stretches.len(),
+        if stretches.len() == 1 { "" } else { "es" },
+        diffs.join(", then ")
+    )
+}
+
 fn internal(e: impl std::fmt::Display) -> ErrorData {
     ErrorData::internal_error(e.to_string(), None)
 }
@@ -383,18 +411,18 @@ impl Annotate {
                 .filter(|o| a.worked_alongside(o))
                 .map(|o| o.id.as_str())
                 .collect();
-            let how = match (&a.baseline, &a.after) {
-                // Equal trees: the change was outside what git sees from here (a
-                // nested repository, a submodule, an ignored path, the database).
-                (Some(before), Some(after)) if before == after => " The project's git trees before and after your change are the same, so the change was outside what git tracks here (a nested repository, an ignored path, the database). Revert it from your note in messages. Then call resolve_annotation again.".to_string(),
-                (Some(before), Some(after)) if !alongside.is_empty() => format!(
-                    " Other pins were being worked on in the same time window ({}), so `git diff {before} {after}` may contain that work too: don't reverse it as a whole. Go through it per file and revert only this pin's lines by hand. Undo any database changes you made too. Then call resolve_annotation again.",
-                    alongside.join(", ")
-                ),
-                (Some(before), Some(after)) => format!(
-                    " Your change is the difference between two git trees of the project: review it with `git diff {before} {after}`. From the project root, `git diff {before} {after} | git apply -R --check` tells whether it reverses cleanly; if so, run it without --check. If not, a later change touched the same files: revert only this change's lines by hand and keep the later work. Undo any database changes you made too. Then call resolve_annotation again."
-                ),
-                _ => " Revert the files and any database changes you made for it (your note in messages says what). Then call resolve_annotation again.".to_string(),
+            let how = if !a.work.is_empty() {
+                undo_route(&a.work, &alongside)
+            } else {
+                // Pins resolved before stretches were recorded: one diff from the
+                // first pickup to the last resolve, which can hold unrelated edits.
+                match (&a.baseline, &a.after) {
+                    (Some(before), Some(after)) if before == after => SAME_TREES.to_string(),
+                    (Some(before), Some(after)) => format!(
+                        " Your change is somewhere in `git diff {before} {after}`, but that diff spans everything that changed in the project between your first pickup and your last resolve of this pin, edits outside it included: don't reverse it as a whole. Go through it per file and revert only this pin's lines by hand. Undo any database changes you made too. Then call resolve_annotation again."
+                    ),
+                    _ => " Revert the files and any database changes you made for it (your note in messages says what). Then call resolve_annotation again.".to_string(),
+                }
             };
             content.push(ContentBlock::text(format!(
                 "Undo requested on {}: the user wants your change reverted.{how}",
@@ -580,9 +608,10 @@ impl Annotate {
         if a.held_for_other(agent, &self.agent, now_millis()) {
             return Ok(None);
         }
-        // The project before this change, for an undo. Kept from the first
-        // pickup: follow-ups and undos compare against the original.
-        let baseline = match a.baseline {
+        // The project at the start of this stretch of work, for an undo. A
+        // stretch runs from pickup to resolve: a reply while it runs, or taking
+        // over a stopped agent, continues it, so no edit falls between two.
+        let snapshot = match a.picked_up {
             None => self.snapshot().await,
             Some(_) => None,
         };
@@ -596,9 +625,12 @@ impl Annotate {
                 if a.status != "open" && !abandoned {
                     return false;
                 }
+                if a.picked_up.is_none() {
+                    a.picked_up = snapshot.clone();
+                }
                 a.status = "doing".into();
                 if a.baseline.is_none() {
-                    a.baseline = baseline;
+                    a.baseline = snapshot;
                     a.claimed_at = Some(now_millis());
                 }
                 if let (true, Some(old)) = (abandoned, from) {
@@ -1073,6 +1105,8 @@ impl Annotate {
             messages: Vec::new(),
             baseline: None,
             after: None,
+            picked_up: None,
+            work: Vec::new(),
             agent: None,
             claimed_at: None,
             done_at: None,
@@ -1262,10 +1296,11 @@ impl Annotate {
         Parameters(args): Parameters<ResolveArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         self.ensure_mine(&args.id)?;
-        // The project after the change: with the baseline, the exact diff to undo.
-        let baseline = self.load(&args.id)?.baseline;
+        // The project after this stretch of work: with its starting point, the
+        // exact diff of this stretch, for an undo.
+        let before = self.load(&args.id)?.picked_up;
         let after = self.snapshot().await;
-        let files = match (baseline, after.clone()) {
+        let files = match (before.clone(), after.clone()) {
             (Some(from), Some(to)) => {
                 let root = self.root.clone();
                 tokio::task::spawn_blocking(move || snapshot::changed_files(&root, &from, &to))
@@ -1283,8 +1318,13 @@ impl Annotate {
                     return false;
                 }
                 a.status = "done".into();
-                a.after = after;
-                a.files = files;
+                a.after = after.clone();
+                if let (Some(before), Some(after)) = (a.picked_up.take(), after) {
+                    a.work.push(model::Work { before, after });
+                }
+                a.files.extend(files);
+                a.files.sort();
+                a.files.dedup();
                 a.done_at = Some(now_millis());
                 a.agent.get_or_insert(agent);
                 if let Some(note) = &args.note {

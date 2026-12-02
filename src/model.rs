@@ -74,12 +74,20 @@ pub struct Annotation {
     /// The conversation after the prompt: Claude's status and questions, the user's replies.
     #[serde(default)]
     pub messages: Vec<Message>,
-    /// Git tree of the project when Claude picked this up, and when it marked
-    /// it done: the diff between them is Claude's change, for an undo.
+    /// Git tree of the project when Claude first picked this up, and when it
+    /// last marked it done (kept for pins from before `work` existed).
     #[serde(default)]
     pub baseline: Option<String>,
     #[serde(default)]
     pub after: Option<String>,
+    /// Git tree at the start of the current stretch of work (the latest pickup).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picked_up: Option<String>,
+    /// Each stretch of work on this pin, pickup to resolve, as the trees before
+    /// and after it. Undo reverses these, newest first; whatever changed in the
+    /// project between two stretches (a commit, other edits) is in none of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work: Vec<Work>,
     /// The agent that has (or had) it; the live claim is in `<id>.claim`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
@@ -95,6 +103,13 @@ pub struct Annotation {
     /// Annotations an agent marked as conflicting, duplicate, depending, related.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
+}
+
+/// One stretch of work on a pin: the project's git trees at pickup and at resolve.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Work {
+    pub before: String,
+    pub after: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
