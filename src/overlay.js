@@ -619,13 +619,18 @@
 		$('.pop .send').addEventListener('click', sendPrompt);
 		text.addEventListener('keydown', (e) => {
 			if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) sendPrompt();
-			else if (e.key === 'Escape') cancel();
+			// preventDefault: inside a page's modal dialog, Escape would also close the dialog.
+			else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
 			else if (e.altKey && e.key.startsWith('Arrow')) { e.preventDefault(); adjust(e.key); }
 		});
 		addEventListener('keydown', (e) => {
 			// e.code: on macOS Option+A types "å", so e.key is never "a" there.
 			if (e.altKey && e.code === 'KeyA') { e.preventDefault(); setActive(!active); }
-			if (e.key === 'Escape' && !sel) { if (panelId) closePanel(); else if (active) setActive(false); }
+			if (e.key === 'Escape' && !sel && (panelId || active)) {
+				// Ours: don't let it close a page dialog too.
+				e.preventDefault();
+				if (panelId) closePanel(); else setActive(false);
+			}
 		}, true);
 		// Keys, focus and clicks inside the overlay are its own: the page's
 		// shortcuts, focus traps and click-outside handlers must not see them.
@@ -674,6 +679,33 @@
 			if (sel && sel.mode === 'area') show(box, selRect());
 		}, { capture: true, passive: true });
 		new ResizeObserver(schedulePlace).observe(document.body);
+
+		// A native modal dialog (showModal) makes everything outside it inert,
+		// the overlay included, so while one is open the overlay's host lives
+		// inside it. The host is a popover: moving it hides it, so it is shown
+		// again, which also puts it back on top of the top layer. A page popover
+		// opened later would sit above it: raise the overlay again then.
+		// (Pins stay in the page and can't be clicked while a modal is open.)
+		function raise() {
+			try {
+				if (ui.matches(':popover-open')) ui.hidePopover();
+				ui.showPopover();
+			} catch { /* no popover support */ }
+		}
+		function placeHost() {
+			const modal = [...document.querySelectorAll('dialog')].filter((d) => d.matches(':modal')).at(-1);
+			const home = modal || html;
+			if (ui.parentNode !== home) {
+				home.append(ui);
+				raise();
+			} else if (!ui.matches(':popover-open')) raise();
+		}
+		let placingHost = 0;
+		const scheduleHost = () => { if (!placingHost) placingHost = requestAnimationFrame(() => { placingHost = 0; placeHost(); }); };
+		// A dialog opening or closing (its open attribute), or removed while open
+		// (the host goes with it), and page popovers toggling.
+		new MutationObserver(scheduleHost).observe(html, { subtree: true, childList: true, attributes: true, attributeFilter: ['open'] });
+		document.addEventListener('toggle', (e) => { if (e.target !== ui && e.newState === 'open') raise(); }, true);
 
 		if ('live' in state) liveOn = state.live === true;
 		updateLive();

@@ -351,6 +351,7 @@ impl Annotate {
             let _ = std::fs::remove_file(self.store.join(image));
         }
         store::release(&self.store, &a.id);
+        store::forget_lock(&self.store, &a.id);
     }
 
     /// Deletes every annotation matching `pick`; returns how many.
@@ -575,6 +576,10 @@ impl Annotate {
             _ => return Ok(None),
         };
         let a = self.load(id)?;
+        // A reply goes to the named agent that made the change first.
+        if a.held_for_other(agent, &self.agent, now_millis()) {
+            return Ok(None);
+        }
         // The project before this change, for an undo. Kept from the first
         // pickup: follow-ups and undos compare against the original.
         let baseline = match a.baseline {
@@ -1719,6 +1724,7 @@ async fn main() -> anyhow::Result<()> {
 
 /// The command Claude runs in the background to be pinged when the user sends
 /// something for this session: `annotate wait` exits as soon as there is one.
+/// An agent that waits under a name adds `--agent <name>`.
 fn ping_command(store: &std::path::Path, process: u32) -> String {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("annotate"));
     format!(
@@ -1728,18 +1734,22 @@ fn ping_command(store: &std::path::Path, process: u32) -> String {
     )
 }
 
-/// `annotate wait [--dir <.annotate folder>] [--owner <server pid>] [--timeout <seconds>]`:
+/// `annotate wait [--dir <.annotate folder>] [--owner <server pid>] [--agent <name>] [--timeout <seconds>]`:
 /// blocks until an annotation is open (new, or the user replied or pressed
 /// Undo), prints one line about it and exits 0. With --owner, pins another
-/// running session has don't count. Exits 2 after the timeout (default an hour).
+/// running session has don't count; with --agent, neither do replies held for
+/// another named agent of the session (the rule wait_for_annotation applies),
+/// so the ping doesn't fire for a pin its agent would skip.
+/// Exits 2 after the timeout (default an hour).
 async fn wait_cli(args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str = "usage: annotate wait [--dir <.annotate folder>] [--owner <server pid>] [--timeout <seconds>]";
-    let (mut dir, mut owner, mut timeout) = (None, None, 3600u64);
+    const USAGE: &str = "usage: annotate wait [--dir <.annotate folder>] [--owner <server pid>] [--agent <name>] [--timeout <seconds>]";
+    let (mut dir, mut owner, mut agent, mut timeout) = (None, None, None, 3600u64);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--dir" => dir = it.next().map(PathBuf::from),
             "--owner" => owner = it.next().and_then(|p| p.parse::<u32>().ok()),
+            "--agent" => agent = it.next().cloned(),
             "--timeout" => timeout = it.next().and_then(|t| t.parse().ok()).unwrap_or(timeout),
             other => anyhow::bail!("unknown argument {other}; {USAGE}"),
         }
@@ -1751,8 +1761,10 @@ async fn wait_cli(args: &[String]) -> anyhow::Result<()> {
             None => std::env::current_dir()?.join(".annotate"),
         },
     };
+    let session_default = owner.map(|pid| format!("agent-{pid}")).unwrap_or_default();
     let for_us = |a: &Annotation| {
         owner.is_none_or(|pid| !matches!(store::owner(&dir, &a.id, pid), Owner::Other(_)))
+            && !a.held_for_other(agent.as_deref(), &session_default, now_millis())
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
     loop {

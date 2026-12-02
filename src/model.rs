@@ -118,7 +118,27 @@ pub fn inverse(relation: &str) -> Option<&'static str> {
     }
 }
 
+/// How long a reply or Undo waits for the named agent that worked on the pin,
+/// before any agent of the session may take it (that one may be finished).
+pub const REPLY_HELD_MS: u64 = 60_000;
+
 impl Annotation {
+    /// Whether `caller`, a named agent in the session that has this pin, should
+    /// leave this reply or Undo to the named agent that worked on the pin, for
+    /// now. Unnamed callers, and pins of the session's default agent, are never held.
+    pub fn held_for_other(&self, caller: Option<&str>, session_default: &str, now: u64) -> bool {
+        let (Some(caller), Some(owner)) = (caller, self.agent.as_deref()) else {
+            return false;
+        };
+        owner != caller
+            && owner != session_default
+            && self.is_follow_up()
+            && self
+                .messages
+                .last()
+                .is_some_and(|m| now < m.at.saturating_add(REPLY_HELD_MS))
+    }
+
     /// True when the user answered and Claude hasn't seen it yet.
     pub fn is_follow_up(&self) -> bool {
         self.status == "open" && self.messages.last().is_some_and(|m| m.from == "user")
@@ -423,6 +443,41 @@ mod tests {
         assert!(
             !mine.worked_alongside(&theirs),
             "started after mine was done"
+        );
+    }
+
+    #[test]
+    fn a_reply_waits_a_minute_for_the_named_agent_that_made_the_change() {
+        let mut a = pin("a-1", "a", 0.0, "");
+        a.agent = Some("frontend".into());
+        a.messages.push(Message::new("user", "bolder", 1_000));
+        let soon = 1_000 + REPLY_HELD_MS - 1;
+        assert!(
+            a.held_for_other(Some("backend"), "agent-7", soon),
+            "another named agent waits"
+        );
+        assert!(
+            !a.held_for_other(Some("frontend"), "agent-7", soon),
+            "its own agent takes it"
+        );
+        assert!(
+            !a.held_for_other(None, "agent-7", soon),
+            "an unnamed caller is never held"
+        );
+        assert!(
+            !a.held_for_other(Some("backend"), "agent-7", 1_000 + REPLY_HELD_MS),
+            "after a minute anyone may"
+        );
+        a.agent = Some("agent-7".into());
+        assert!(
+            !a.held_for_other(Some("backend"), "agent-7", soon),
+            "the session's default agent holds nothing"
+        );
+        a.agent = Some("frontend".into());
+        a.status = "done".into();
+        assert!(
+            !a.held_for_other(Some("backend"), "agent-7", soon),
+            "only replies are held"
         );
     }
 

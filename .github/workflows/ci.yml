@@ -87,6 +87,27 @@ jobs:
           key: ${{ runner.os }}-test-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: cargo test --locked
 
+  apple:
+    # Both macOS targets, type-checked on Linux: nothing here needs the macOS
+    # SDK (no C code, check doesn't link), so the Intel build that only the
+    # release made before is covered on every push, without a scarce macOS runner.
+    name: macOS targets (check)
+    needs: [fmt]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-apple-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - run: cargo check --locked --all-targets --target x86_64-apple-darwin --target aarch64-apple-darwin
+
   deny:
     name: Dependencies (cargo-deny)
     runs-on: ubuntu-latest
