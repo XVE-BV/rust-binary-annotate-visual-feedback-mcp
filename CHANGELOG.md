@@ -2,6 +2,19 @@
 
 All notable changes are listed here. The release workflow adds each release's notes automatically.
 
+## v0.3.4 - 2026-12-03
+
+### What's Changed
+
+* Build(deps): bump the cargo group across 1 directory with 2 updates by @dependabot[bot] in https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp/pull/2
+* Pins reach Claude even when the ping can't run by @jonasvanderhaegen-xve in https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp/pull/14
+
+### New Contributors
+
+* @dependabot[bot] made their first contribution in https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp/pull/2
+
+**Full Changelog**: https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp/compare/v0.3.3...v0.3.4
+
 ## v0.3.3 - 2026-12-02
 
 ### What's Changed
