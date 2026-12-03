@@ -7,9 +7,16 @@ Working pins from the annotate window. The user points at things on a page; each
 
 START:
   open_page(url) → window opens; tell the user once: Alt+A, drag a box or click an element, type, Ctrl+Enter
-  status → ping_command: run it as a background shell command, with `--agent <your name>` appended when you wait under a name; it exits when a pin needs you. Start it again after each pickup.
+  status → ping_command: run it as a background shell command, with `--agent <your name>` appended when you wait under a name. It waits as long as it takes and exits when a pin needs you; start it again after each pickup.
   wait_for_annotation(agent=<short role name>) → oldest pin for this session, claimed (amber); a reply on another named agent's pin waits a minute for that agent
   └─ "No new annotation yet" ⇒ stop calling it in a loop; the ping tells you when to come back
+
+PING (the background command) ended:
+  exit 0 ⇒ a pin needs you: wait_for_annotation, then start the ping again
+  exit 3 ⇒ its annotate server stopped (a /mcp reconnect): status → start that ping_command; status fails ⇒ ask the user to reconnect with /mcp
+  exit 2 ⇒ only with an explicit --timeout: start it again
+  stopped by Claude Code (low memory) ⇒ don't start it again; tell the user once that pins now come in with their next message to you
+"annotate: N pins waiting" in your context (the plugin's prompt hook) ⇒ wait_for_annotation(timeout_secs 5) first, then answer the message
 
 READ THE PIN (wait_for_annotation / get_annotation result):
   leading text block names the kind: "Undo requested" | "Follow-up" | "Taken over from" | none ⇒ new pin
@@ -40,7 +47,7 @@ RESOLVE:
   resolve_annotation(id, note): what changed and where, one or two plain sentences the user can check. Never "should now".
   refused with "the user replied while you worked" ⇒ wait_for_annotation picks the reply up as a follow-up; handle it, then resolve
   result lists pins whose changes touched the same files ⇒ screenshot each, link_annotations where they clash
-  then wait_for_annotation again
+  then wait_for_annotation(timeout_secs 5) again: it takes a pin that already waits; the ping reports later ones
 
 FOLLOW-UP ("Follow-up on <id>"):
   same pin, new instruction; the whole thread is context. Change, verify, resolve again.

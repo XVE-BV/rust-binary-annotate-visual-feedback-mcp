@@ -1187,8 +1187,9 @@ impl Annotate {
         }
         page.goto(&args.url).await.map_err(internal)?;
         Ok(text(format!(
-            "Opened {} in the annotate window. Ask the user to annotate (Annotate button or Alt+A; drag an area or click an element, type the change, Ctrl+Enter), then call wait_for_annotation.",
-            args.url
+            "Opened {} in the annotate window. Ask the user to annotate (Annotate button or Alt+A; drag an area or click an element, type the change, Ctrl+Enter). Start the ping in the background, {}, then call wait_for_annotation.",
+            args.url,
+            ping_command(&self.store, self.process, None)
         )))
     }
 
@@ -1212,8 +1213,13 @@ impl Annotate {
                         Owner::Stale(_)
                     );
                 if (a.status == "open" || abandoned)
-                    && let Some(found) = self.take(&a.id, args.agent.as_deref()).await?
+                    && let Some(mut found) = self.take(&a.id, args.agent.as_deref()).await?
                 {
+                    // The ping exits once it reports a pin: say how to start it again.
+                    found.content.push(ContentBlock::text(format!(
+                        "Ping: if yours isn't running (it exits once it reports a pin), start it again in the background: {}",
+                        ping_command(&self.store, self.process, args.agent.as_deref())
+                    )));
                     return Ok(found);
                 }
             }
@@ -1221,9 +1227,10 @@ impl Annotate {
             let next = (tokio::time::Instant::now() + Duration::from_secs(1)).min(deadline);
             let _ = tokio::time::timeout_at(next, arrived).await;
             if tokio::time::Instant::now() >= deadline {
-                return Ok(text(
-                    "No new annotation yet. Call wait_for_annotation again to keep waiting.",
-                ));
+                return Ok(text(format!(
+                    "No new annotation yet. Don't call this in a loop: keep the ping running in the background, {}; it exits when a pin needs you.",
+                    ping_command(&self.store, self.process, args.agent.as_deref())
+                )));
             }
         }
     }
@@ -1360,11 +1367,12 @@ impl Annotate {
         };
         self.push_current().await;
         let related = related_lines(&a, &self.all());
+        const NEXT: &str = "Next: wait_for_annotation (timeout_secs 5) takes a pin that is already waiting; the ping reports later ones.";
         Ok(text(if related.is_empty() {
-            format!("{} marked done.", a.id)
+            format!("{} marked done. {NEXT}", a.id)
         } else {
             format!(
-                "{} marked done. These may be affected by your change; check them and link_annotations where they conflict:\n{}",
+                "{} marked done. {NEXT} These may be affected by your change; check them and link_annotations where they conflict:\n{}",
                 a.id,
                 related.join("\n")
             )
@@ -1637,7 +1645,7 @@ impl Annotate {
                 "window_open": page.is_some(), "page": page, "live_reload": self.live.load(Ordering::Relaxed),
                 "agent": self.agent, "claims": claims,
                 "annotations": { "open": count("open"), "doing": count("doing"), "waiting": count("waiting"), "done": count("done"), "approved": count("approved") },
-                "ping_command": ping_command(&self.store, self.process),
+                "ping_command": ping_command(&self.store, self.process, None),
                 "version": env!("CARGO_PKG_VERSION"),
             }))
             .map_err(internal)?,
@@ -1749,6 +1757,10 @@ async fn main() -> anyhow::Result<()> {
     if args.get(1).map(String::as_str) == Some("wait") {
         return wait_cli(&args[2..]).await;
     }
+    if args.get(1).map(String::as_str) == Some("pending") {
+        pending_cli(&args[2..]);
+        return Ok(());
+    }
     let annotate = Annotate::new()?;
     let handle = annotate.clone();
     let store_dir = annotate.store.clone();
@@ -1772,14 +1784,29 @@ async fn main() -> anyhow::Result<()> {
 
 /// The command Claude runs in the background to be pinged when the user sends
 /// something for this session: `annotate wait` exits as soon as there is one.
-/// An agent that waits under a name adds `--agent <name>`.
-fn ping_command(store: &std::path::Path, process: u32) -> String {
+/// With the agent's name when it waits under one.
+fn ping_command(store: &std::path::Path, process: u32, agent: Option<&str>) -> String {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("annotate"));
+    let agent = agent
+        .map(|a| format!(" --agent \"{a}\""))
+        .unwrap_or_default();
     format!(
-        "\"{}\" wait --dir \"{}\" --owner {process}",
+        "\"{}\" wait --dir \"{}\" --owner {process}{agent}",
         exe.display(),
         store.display()
     )
+}
+
+/// What an open annotation is, and the user's words for it.
+fn describe(a: &Annotation) -> (&'static str, &str) {
+    match a.messages.last() {
+        _ if a.undo_requested() => (
+            "undo requested on",
+            a.messages.last().map_or("", |m| m.text.as_str()),
+        ),
+        Some(m) if a.is_follow_up() => ("reply on", m.text.as_str()),
+        _ => ("new annotation", a.prompt.as_str()),
+    }
 }
 
 /// `annotate wait [--dir <.annotate folder>] [--owner <server pid>] [--agent <name>] [--timeout <seconds>]`:
@@ -1788,17 +1815,19 @@ fn ping_command(store: &std::path::Path, process: u32) -> String {
 /// running session has don't count; with --agent, neither do replies held for
 /// another named agent of the session (the rule wait_for_annotation applies),
 /// so the ping doesn't fire for a pin its agent would skip.
-/// Exits 2 after the timeout (default an hour).
+/// It waits as long as it takes. With --owner it exits 3 once that server has
+/// stopped (a reconnect starts a new server, with a ping of its own); with
+/// --timeout it exits 2 after that many seconds.
 async fn wait_cli(args: &[String]) -> anyhow::Result<()> {
     const USAGE: &str = "usage: annotate wait [--dir <.annotate folder>] [--owner <server pid>] [--agent <name>] [--timeout <seconds>]";
-    let (mut dir, mut owner, mut agent, mut timeout) = (None, None, None, 3600u64);
+    let (mut dir, mut owner, mut agent, mut timeout) = (None, None, None, None::<u64>);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--dir" => dir = it.next().map(PathBuf::from),
             "--owner" => owner = it.next().and_then(|p| p.parse::<u32>().ok()),
             "--agent" => agent = it.next().cloned(),
-            "--timeout" => timeout = it.next().and_then(|t| t.parse().ok()).unwrap_or(timeout),
+            "--timeout" => timeout = it.next().and_then(|t| t.parse().ok()),
             other => anyhow::bail!("unknown argument {other}; {USAGE}"),
         }
     }
@@ -1814,31 +1843,116 @@ async fn wait_cli(args: &[String]) -> anyhow::Result<()> {
         owner.is_none_or(|pid| !matches!(store::owner(&dir, &a.id, pid), Owner::Other(_)))
             && !a.held_for_other(agent.as_deref(), &session_default, now_millis())
     };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
+    let deadline = timeout.map(|t| tokio::time::Instant::now() + Duration::from_secs(t));
     loop {
         if let Some(a) = model::load_all(&dir)
             .into_iter()
             .find(|a| a.status == "open" && for_us(a))
         {
-            let what = if a.undo_requested() {
-                "undo requested on".to_string()
-            } else if a.is_follow_up() {
-                "reply on".to_string()
-            } else {
-                "new annotation".to_string()
-            };
-            let said = match a.messages.last() {
-                Some(m) if a.is_follow_up() => m.text.as_str(),
-                _ => a.prompt.as_str(),
-            };
+            let (what, said) = describe(&a);
             println!("annotate: {what} {}: {said}", a.id);
             println!("Call the annotate tool wait_for_annotation to pick it up.");
             return Ok(());
         }
-        if tokio::time::Instant::now() >= deadline {
-            println!("annotate: nothing new within {timeout}s");
+        // The server's heartbeat is gone or stood still: its tools are gone
+        // too. Right after the machine wakes from sleep the server may not
+        // have beaten yet, so look once more before saying so. If it is still
+        // wrong, status answers with this same command: starting it costs nothing.
+        if let Some(pid) = owner
+            && !store::alive(&dir, pid)
+            && {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                !store::alive(&dir, pid)
+            }
+        {
+            println!(
+                "annotate: the annotate server this ping belongs to (process {pid}) has stopped."
+            );
+            println!(
+                "Call the annotate tool status and start its ping_command in the background; if status fails, ask the user to reconnect the server with /mcp."
+            );
+            std::process::exit(3);
+        }
+        if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+            println!(
+                "annotate: nothing new within {}s",
+                timeout.unwrap_or_default()
+            );
             std::process::exit(2);
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// `annotate pending [--dir <.annotate folder>]`, for Claude Code's
+/// UserPromptSubmit hook: one line when pins wait in the annotate window, so
+/// they reach Claude with the user's next message even when no ping runs
+/// (Claude Code stops background tasks when memory runs low). Silent
+/// otherwise, and never fails: a hook that exits 2 would block the prompt.
+fn pending_cli(args: &[String]) {
+    let mut dir = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--dir" {
+            dir = it.next().map(PathBuf::from);
+        }
+    }
+    // Where the server keeps them: $ANNOTATE_DIR, else .annotate in the
+    // session's directory (the hook's JSON on stdin says which).
+    let Some(dir) = dir
+        .or_else(|| std::env::var_os("ANNOTATE_DIR").map(PathBuf::from))
+        .or_else(|| hook_cwd().map(|cwd| cwd.join(".annotate")))
+    else {
+        return;
+    };
+    if !dir.is_dir() {
+        return;
+    }
+    let open: Vec<Annotation> = model::load_all(&dir)
+        .into_iter()
+        .filter(|a| a.status == "open")
+        .collect();
+    if open.is_empty() {
+        return;
+    }
+    let short = |s: &str| {
+        let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        match s.char_indices().nth(80) {
+            Some((i, _)) => format!("{}…", &s[..i]),
+            None => s,
+        }
+    };
+    let mut shown: Vec<String> = open
+        .iter()
+        .take(3)
+        .map(|a| {
+            let (what, said) = describe(a);
+            format!("{what} {}: \"{}\"", a.id, short(said))
+        })
+        .collect();
+    if open.len() > 3 {
+        shown.push(format!("{} more", open.len() - 3));
+    }
+    println!(
+        "annotate: {} waiting in the annotate window ({}). Call the annotate tool wait_for_annotation (timeout_secs 5) to pick up the ones for this session.",
+        if open.len() == 1 {
+            "1 pin is".to_string()
+        } else {
+            format!("{} pins are", open.len())
+        },
+        shown.join("; ")
+    );
+}
+
+/// The session's working directory, from the hook's JSON on stdin; else ours.
+fn hook_cwd() -> Option<PathBuf> {
+    use std::io::{IsTerminal, Read};
+    let mut input = String::new();
+    if !std::io::stdin().is_terminal() {
+        let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
+    }
+    serde_json::from_str::<Value>(&input)
+        .ok()
+        .and_then(|v| v.get("cwd")?.as_str().map(PathBuf::from))
+        .or_else(|| std::env::current_dir().ok())
 }
