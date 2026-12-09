@@ -50,10 +50,10 @@ use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
     model::{
-        CallToolResult, ContentBlock, GetSkillRequestParams, GetSkillResult, Implementation,
-        ListResourcesResult, ListSkillsResult, PaginatedRequestParams, ReadResourceRequestParams,
-        ReadResourceResponse, ReadResourceResult, ResourceContents, ServerCapabilities,
-        ServerConfig,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+        GetSkillRequestParams, GetSkillResult, Implementation, ListResourcesResult,
+        ListSkillsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+        ReadResourceResult, ResourceContents, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     tool, tool_handler, tool_router,
@@ -71,6 +71,9 @@ const WORLD: &str = "annotate";
 const BINDING: &str = "__annotate";
 /// Sent to the opened site so it can add source hints (see the WordPress mu-plugin).
 const COOKIE: &str = "annotate";
+/// The guide to working pins (skills/feedback-loop-skill): tools wait until
+/// the session has read it.
+const GUIDE: &str = "skill://feedback-loop-skill/SKILL.md";
 /// Re-requests the stylesheets whose file name is in `names` and returns the
 /// names it found, so CSS changes show without a reload.
 const CSS_SWAP_JS: &str = "(names) => { const v = Date.now(), found = []; for (const l of document.querySelectorAll('link[rel=\"stylesheet\"]')) { const u = new URL(l.href, location.href); const name = decodeURIComponent(u.pathname.split('/').pop()); if (!names.includes(name)) continue; u.searchParams.set('annotate-v', v); l.href = u.href; found.push(name); } return found; }";
@@ -111,6 +114,9 @@ struct Annotate {
     /// How many of a pin's messages each agent of this session has been given,
     /// by pin id and agent name: a later pickup brings only what came after.
     given: Arc<std::sync::Mutex<HashMap<(String, String), usize>>>,
+    /// Whether this session has read the guide. Until then every tool but
+    /// `guide` refuses, so no agent works pins without knowing the loop.
+    guided: Arc<AtomicBool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -373,7 +379,21 @@ impl Annotate {
             process,
             agent: format!("agent-{process}"),
             given: Arc::default(),
+            guided: Arc::default(),
         }
+    }
+
+    /// Every tool but `guide` waits until the session has read the guide.
+    fn gate(&self, tool: &str) -> Result<(), ErrorData> {
+        if tool == "guide" || self.guided.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        Err(ErrorData::invalid_request(
+            format!(
+                "guide-gate: this session has not read the annotate guide. Call the annotate tool guide (or load feedback-loop-skill, the same text) and follow it, then retry this exact {tool} call."
+            ),
+            None,
+        ))
     }
 
     fn load(&self, id: &str) -> Result<Annotation, ErrorData> {
@@ -806,8 +826,9 @@ impl Annotate {
             }
         }
         let exe = browser_executable().map_err(internal)?;
+        let named = std::env::var_os("ANNOTATE_BROWSER").is_some();
         let config = BrowserConfig::builder()
-            .chrome_executable(exe)
+            .chrome_executable(&exe)
             .with_head()
             .respect_https_errors()
             .viewport(None)
@@ -816,7 +837,19 @@ impl Annotate {
             .build()
             .map_err(internal)?;
         let (browser, mut handler) = match Browser::launch(config).await {
-            Ok(launched) => launched,
+            Ok((mut browser, handler)) => {
+                // A browser the user named is untested. One that ignores
+                // --user-data-dir shows the user's own tabs, and the cleanup
+                // below closes the tabs it finds: stop it instead.
+                if named && !self.on_own_profile(&browser).await {
+                    let _ = browser.kill().await;
+                    return Err(internal(format!(
+                        "{} did not start with annotate's own profile, so annotate can't use it and stopped it again. Tell the user to unset ANNOTATE_BROWSER or to name another browser.",
+                        exe.display()
+                    )));
+                }
+                (browser, handler)
+            }
             // The profile is in use, usually by the window of an annotate server
             // that was killed (a /mcp reconnect does that): take that window over.
             Err(launch) => self.running_browser().await.ok_or_else(|| {
@@ -998,6 +1031,24 @@ impl Annotate {
             .await
             .as_ref()
             .is_some_and(|s| s.generation == generation)
+    }
+
+    /// Whether a browser we launched runs on annotate's profile: Chrome writes
+    /// the DevTools path of the browser that uses a profile into that profile,
+    /// just after it reports the address.
+    async fn on_own_profile(&self, browser: &Browser) -> bool {
+        let file = self.profile.join("DevToolsActivePort");
+        for _ in 0..30 {
+            if let Ok(written) = tokio::fs::read_to_string(&file).await
+                && let Some(path) = written.lines().nth(1).map(str::trim)
+                && !path.is_empty()
+                && browser.websocket_address().ends_with(path)
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
     }
 
     /// The browser a killed annotate server left running on this profile.
@@ -1247,6 +1298,14 @@ impl Annotate {
 
 #[tool_router]
 impl Annotate {
+    #[tool(
+        description = "Returns the guide to working annotate pins and unlocks the other annotate tools: each of them refuses until this session has read the guide, through this tool or as feedback-loop-skill (the same text). Call it once, first, and follow it."
+    )]
+    async fn guide(&self) -> Result<CallToolResult, ErrorData> {
+        self.guided.store(true, Ordering::Relaxed);
+        Ok(text(skills::read(GUIDE).unwrap_or_default()))
+    }
+
     #[tool(
         description = "Opens a page in the annotate browser window (Chrome, Edge, Chromium or Brave, with its own profile; launched on first use). There the user clicks Annotate or presses Alt+A, drags a rectangle or clicks an element, and types what to change. Then call wait_for_annotation. Code changes in the project reload the page live."
     )]
@@ -1789,6 +1848,18 @@ impl ServerHandler for Annotate {
         )
         // Named here: rmcp's from_build_env() reports rmcp's own name and version.
         .with_server_info(Implementation::new("annotate", env!("CARGO_PKG_VERSION")))
+        .with_instructions("Call guide first: every other annotate tool refuses until this session has read the guide, through the guide tool or as feedback-loop-skill (the same text).")
+    }
+
+    /// Every tool but `guide` waits until the session has read the guide.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        self.gate(&request.name)?;
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        Self::tool_router().call(call).await
     }
 
     async fn list_skills(
@@ -1824,6 +1895,10 @@ impl ServerHandler for Annotate {
         request: ReadResourceRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
+        // How a host loads the skill: reading the guide this way counts too.
+        if request.uri == GUIDE {
+            self.guided.store(true, Ordering::Relaxed);
+        }
         let Some(text) = skills::read(&request.uri) else {
             return Err(ErrorData::resource_not_found(
                 format!("unknown resource {}", request.uri),
@@ -2044,6 +2119,21 @@ fn hook_cwd() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tools_wait_until_the_guide_was_read() {
+        let server = server_with_pin("gate");
+        let refused = server.gate("open_page").unwrap_err();
+        assert!(refused.message.contains("guide-gate") && refused.message.contains("open_page"));
+        assert!(server.gate("guide").is_ok(), "the way in is never gated");
+
+        let guide = server.guide().await.unwrap();
+        assert!(
+            texts(&guide).contains("name: feedback-loop-skill"),
+            "the guide is the skill's text"
+        );
+        assert!(server.gate("open_page").is_ok());
+    }
 
     #[test]
     fn a_named_browser_is_used_or_is_an_error() {

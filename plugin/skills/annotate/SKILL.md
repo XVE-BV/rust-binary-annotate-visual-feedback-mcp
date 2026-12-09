@@ -6,9 +6,10 @@ argument-hint: "[url]"
 
 Start an annotate session. URL from the user: $ARGUMENTS
 
-1. Load `feedback-loop-skill` and follow it for everything after this file.
+1. Load `feedback-loop-skill` and follow it for everything after this file. The annotate tools refuse ("guide-gate") until this session has read it.
    ├─ listed as a skill of this plugin's MCP server (name ends in `:feedback-loop-skill`) ⇒ invoke it
-   └─ not listed (older Claude Code) ⇒ read the resource `skill://feedback-loop-skill/SKILL.md` from the annotate MCP server
+   ├─ not listed (older Claude Code) ⇒ call the annotate tool `guide`: it returns the same text
+   └─ a tool still answers "guide-gate" (also after a /mcp reconnect) ⇒ call `guide` once, then retry
 2. Pick the page:
    ├─ URL given ⇒ that one
    ├─ none ⇒ `status`: a window already open on a page ⇒ keep it

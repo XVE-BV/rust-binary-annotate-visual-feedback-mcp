@@ -25,7 +25,7 @@ In Claude Code (the plugin is called `frontend`; annotate is its first tool):
 /plugin install frontend@xve-claude-marketplace
 ```
 
-You need a Chromium-based browser. annotate looks for Google Chrome, Microsoft Edge, Chromium and Brave, in that order, and takes the first one it finds. To use another one, set `ANNOTATE_BROWSER` to its executable (on macOS the file inside the app, such as `/Applications/Chromium.app/Contents/MacOS/Chromium`). Arc, Dia, Vivaldi and Opera are untested: annotate needs a browser that opens a window with its own profile next to the one you already have open, and that speaks the Chrome DevTools Protocol. Firefox and Safari don't work.
+You need a Chromium-based browser. annotate looks for Google Chrome, Microsoft Edge, Chromium and Brave, in that order, and takes the first one it finds. To use another one, set `ANNOTATE_BROWSER` to its executable (on macOS the file inside the app, such as `/Applications/Chromium.app/Contents/MacOS/Chromium`). Arc, Dia, Vivaldi and Opera are untested: annotate needs a browser that opens a window with its own profile next to the one you already have open, and that speaks the Chrome DevTools Protocol. A browser you name that starts without annotate's profile is stopped again and reported, so your own tabs are never touched. Firefox and Safari don't work.
 
 Binaries are built for Windows x64, macOS (Apple silicon and Intel) and Linux (x64 and arm64). The Linux ones are static, so they also run on older distributions (tested on Debian 11).
 
@@ -94,6 +94,7 @@ The overlay runs in an isolated script world, and the server talks to it only th
 
 | Tool | What it does |
 |---|---|
+| `guide` | Returns the guide to working pins (the text of `feedback-loop-skill`) and unlocks the other tools |
 | `open_page` | Opens a URL in the annotate window, launching it on first use, or relaunching it after you closed it |
 | `wait_for_annotation` | Waits for the next annotation, reply or Undo for this session and returns it, claimed: a new pin in full, a reply or Undo on a pin the agent had before as the new messages only |
 | `list_annotations`, `get_annotation` | Lists, or reads one with its image. Reading claims nothing |
@@ -119,6 +120,8 @@ The overlay runs in an isolated script world, and the server talks to it only th
 The two served skills are the `skills/<name>/SKILL.md` files of this repository. They are compiled into the binary and offered over MCP (`skills/list`, `skills/get` and `skill://<name>/SKILL.md` resources, SEP-2640), so they always match the tools of the binary that serves them. Claude Code 2.1.331 or later lists them as skills of the server; any MCP client can read them as resources.
 
 To add one: a `skills/<name>/SKILL.md` whose frontmatter is exactly `name` and `description` (one line, at most 250 characters), plus a row in `src/skills.rs`. The tests fail when the two disagree.
+
+**The guide comes first.** Every tool but `guide` refuses with a `guide-gate` message until the session has read `feedback-loop-skill`: loaded as a skill, read as its resource, or returned by the `guide` tool. That way no agent works pins without knowing the loop (the ping instead of polling, the screenshot check, replies in the thread). The server's instructions say so up front. A `/mcp` reconnect starts a new server, which asks once more.
 
 ## Storage and settings
 
