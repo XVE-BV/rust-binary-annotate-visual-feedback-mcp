@@ -8,7 +8,7 @@ It works on any site you can open in a browser: WordPress, Laravel, static HTML,
  Claude Code ──MCP (stdio)──▶ annotate (Rust binary)
                                  │  Chrome DevTools Protocol
                                  ▼
-                      Chrome or Edge window, its own profile
+                      Chromium browser window, its own profile
                       overlay in an isolated world: draw, click,
                       prompt, pins, a panel per pin
                                  │
@@ -25,7 +25,9 @@ In Claude Code (the plugin is called `frontend`; annotate is its first tool):
 /plugin install frontend@xve-claude-marketplace
 ```
 
-You need Google Chrome or Microsoft Edge. Binaries are built for Windows x64, macOS (Apple silicon and Intel) and Linux (x64 and arm64). The Linux ones are static, so they also run on older distributions (tested on Debian 11).
+You need a Chromium-based browser. annotate looks for Google Chrome, Microsoft Edge, Chromium and Brave, in that order, and takes the first one it finds. To use another one, set `ANNOTATE_BROWSER` to its executable (on macOS the file inside the app, such as `/Applications/Chromium.app/Contents/MacOS/Chromium`). Arc, Dia, Vivaldi and Opera are untested: annotate needs a browser that opens a window with its own profile next to the one you already have open, and that speaks the Chrome DevTools Protocol. Firefox and Safari don't work.
+
+Binaries are built for Windows x64, macOS (Apple silicon and Intel) and Linux (x64 and arm64). The Linux ones are static, so they also run on older distributions (tested on Debian 11).
 
 ## Use
 
@@ -49,7 +51,7 @@ A browser window opens on the page:
 
 Pins: blue is open, amber means Claude is on it, purple means Claude asked you something (answer in the panel), green is done and waiting for your check, grey is approved. Pins follow their element while the page scrolls, and pins and an open panel come back after a reload.
 
-**The loop.** Claude picks annotations up as you send them, makes the change, checks it with a screenshot and marks the pin done. A reply or an Undo in the panel goes back to Claude the same way, with the whole thread. Your request and replies show ✓ once saved and ✓✓ once Claude has picked them up. If you reply while Claude is still working, it can't mark the pin done until it has read your reply.
+**The loop.** Claude picks annotations up as you send them, makes the change, checks it with a screenshot and marks the pin done. A reply or an Undo in the panel goes back to Claude the same way. Claude gets the whole pin once; a later reply or Undo brings only the messages added since, without the screenshot, HTML and styles again, so a long thread doesn't cost more with every reply. Your request and replies show ✓ once saved and ✓✓ once Claude has picked them up. If you reply while Claude is still working, it can't mark the pin done until it has read your reply.
 
 **Live reload.** While the window is open, the server watches the project. A changed stylesheet that the page loads with `<link>` is swapped in place; any other change (PHP, Blade, Twig, JS, templates, inlined or `@import`ed CSS) reloads the page. A reload waits as long as you are typing a prompt or reply, and changes made in the meantime land in one update. Dependency folders, caches, uploads and Laravel's `storage/` are ignored.
 
@@ -93,7 +95,7 @@ The overlay runs in an isolated script world, and the server talks to it only th
 | Tool | What it does |
 |---|---|
 | `open_page` | Opens a URL in the annotate window, launching it on first use, or relaunching it after you closed it |
-| `wait_for_annotation` | Waits for the next annotation, reply or Undo for this session and returns it in full, claimed |
+| `wait_for_annotation` | Waits for the next annotation, reply or Undo for this session and returns it, claimed: a new pin in full, a reply or Undo on a pin the agent had before as the new messages only |
 | `list_annotations`, `get_annotation` | Lists, or reads one with its image. Reading claims nothing |
 | `reply_annotation` | Posts in a pin's thread; as a question, the pin turns purple until you answer |
 | `resolve_annotation` | Marks one done with a note, and reports pins whose changes touched the same files. Refused while a reply waits |
@@ -122,6 +124,7 @@ To add one: a `skills/<name>/SKILL.md` whose frontmatter is exactly `name` and `
 
 - **Annotations:** `<project>/.annotate/`, one JSON and one WebP per annotation, plus claims, locks, heartbeats and each server's snapshot index. The folder carries its own `.gitignore`. Claude Code starts the server in the project folder; set `ANNOTATE_DIR` to keep annotations elsewhere.
 - **Browser profile** with your logins: `%LOCALAPPDATA%\xve-annotate\profile` on Windows, the matching local data folder on macOS and Linux, shared by all projects. Set `ANNOTATE_PROFILE` to use another one, for example per client.
+- **Browser:** the first of Chrome, Edge, Chromium and Brave that is installed. Set `ANNOTATE_BROWSER` to the executable of another Chromium-based browser to use that one.
 - **A reconnect** (`/mcp`) kills the old server but leaves its window open; the next `open_page` takes that window over. When Claude Code ends a session normally, the window closes.
 
 ## Development

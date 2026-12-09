@@ -1,7 +1,7 @@
 //! What gets stored: one JSON file (plus a WebP) per annotation.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Rect {
@@ -170,6 +170,21 @@ impl Annotation {
             && self.messages.last().and_then(|m| m.action.as_deref()) == Some("undo")
     }
 
+    /// The pin for an agent that was given it before: which one it is, and
+    /// the messages after the first `given`.
+    pub fn since(&self, given: usize) -> Value {
+        json!({
+            "id": self.id,
+            "status": self.status,
+            "url": self.url,
+            "prompt": self.prompt,
+            "selector": self.selector,
+            "source": where_from(&self.source),
+            "earlier_messages": given.min(self.messages.len()),
+            "messages": self.messages.iter().skip(given).collect::<Vec<_>>(),
+        })
+    }
+
     /// Adds or replaces the link to `other`; relation "none" removes it.
     pub fn set_link(&mut self, other: &str, relation: &str, note: Option<String>) {
         self.links.retain(|l| l.id != other);
@@ -332,7 +347,6 @@ pub fn where_from(source: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn page_key_ignores_the_fragment() {
