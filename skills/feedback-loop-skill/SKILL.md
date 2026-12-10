@@ -25,6 +25,8 @@ READ THE PIN (wait_for_annotation / get_annotation result):
   image = what the user saw; selector / html / text / styles = the element
   source.chain = source hints, nearest first; source.page = page template and theme
   └─ no hints ⇒ grep the project for text and classes from html; the site can add hints (source-hints-skill)
+  "This session was given <id> before" ⇒ short form of a pin you had: messages = only those added since (earlier_messages counts the rest), no html, styles or image
+  └─ the rest is gone from your context (compaction, a new subagent) ⇒ get_annotation(id) returns the whole pin
 
 LOCATE BEFORE EDITING:
   hint names a file ⇒ open it, confirm the element's text or classes are in it
