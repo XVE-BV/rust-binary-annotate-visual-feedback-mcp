@@ -2,6 +2,14 @@
 
 All notable changes are listed here. The release workflow adds each release's notes automatically.
 
+## v0.3.6 - 2026-12-10
+
+### What's Changed
+
+* Review findings: pin files checked, typing stays in the overlay, one session per window, merges wait for CI; 0.3.6 by @jonasvanderhaegen-xve in https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp/pull/25
+
+**Full Changelog**: https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp/compare/v0.3.5...v0.3.6
+
 ## v0.3.5 - 2026-12-10
 
 ### What's Changed
