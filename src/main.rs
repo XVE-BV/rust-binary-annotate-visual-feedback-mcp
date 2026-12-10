@@ -66,7 +66,6 @@ use store::{Claim, Owner, now_millis};
 use tokio::sync::{Mutex, Notify};
 
 const OVERLAY_JS: &str = include_str!("overlay.js");
-const INSPECT_JS: &str = include_str!("inspect.js");
 /// Isolated script world: the page's own JS can't see or break the overlay.
 const WORLD: &str = "annotate";
 const BINDING: &str = "__annotate";
@@ -871,8 +870,8 @@ impl Annotate {
             })
     }
 
-    /// Hands the overlay one piece of state (pins, live, ack, image, toast,
-    /// highlight, hidden; `Value::Null` clears it), in its own isolated world.
+    /// Hands the overlay one piece of state (pins, live, ack, failed, image,
+    /// toast, highlight, hidden; `Value::Null` clears it), in its own isolated world.
     async fn signal(&self, page: &Page, name: &str, value: Value) -> Result<(), ErrorData> {
         let ctx = self.overlay_context().await.ok_or_else(|| {
             internal("the annotate overlay isn't on this page (an error page, a PDF?)")
@@ -923,12 +922,21 @@ impl Annotate {
             .await;
     }
 
-    async fn inspect_on(page: &Page, selector: &str) -> Result<Option<Value>, ErrorData> {
-        let js = format!(
-            "({INSPECT_JS})({})",
-            serde_json::to_string(selector).map_err(internal)?
-        );
-        page.evaluate(js)
+    /// What the overlay tells about one element (`__annotateInspect` in
+    /// overlay.js), asked in the overlay's world and not in the page's.
+    async fn inspect_on(&self, page: &Page, selector: &str) -> Result<Option<Value>, ErrorData> {
+        let ctx = self.overlay_context().await.ok_or_else(|| {
+            internal("the annotate overlay isn't on this page (an error page, a PDF?)")
+        })?;
+        let call = EvaluateParams::builder()
+            .expression(format!(
+                "globalThis.__annotateInspect({})",
+                serde_json::to_string(selector).map_err(internal)?
+            ))
+            .context_id(ctx)
+            .build()
+            .map_err(internal)?;
+        page.evaluate_expression(call)
             .await
             .map_err(internal)?
             .into_value::<Option<Value>>()
@@ -1515,7 +1523,10 @@ impl Annotate {
     /// Messages from the overlay: a new annotation, a reply in a pin's thread,
     /// the live-reload switch, or "clear" from the trash button.
     async fn on_binding(&self, page: &Page, raw: &str) -> anyhow::Result<()> {
-        let msg: Value = serde_json::from_str(raw)?;
+        // What can't be read is a new annotation with half a character in it
+        // (no other message carries text of the page). It goes to capture,
+        // which tells the overlay: it is waiting for its answer.
+        let msg: Value = serde_json::from_str(raw).unwrap_or_default();
         match msg["type"].as_str() {
             Some("clear") => {
                 let url = msg["url"].as_str().unwrap_or_default();
@@ -1584,9 +1595,29 @@ impl Annotate {
         Ok(())
     }
 
-    /// A new annotation from the overlay. It is saved even when the screenshot
-    /// fails, and the overlay always gets its ack, so a typed prompt is never lost.
+    /// A new annotation from the overlay, which hid itself for the screenshot
+    /// and waits for the answer: "ack" once the annotation is in the store, or
+    /// "failed" with the reason, and then it puts the prompt back in its box.
     async fn capture(&self, page: &Page, raw: &str) -> anyhow::Result<()> {
+        let kept = self.keep(page, raw).await;
+        self.push_state(page).await;
+        let answer = match &kept {
+            Ok(client_ref) => {
+                self.arrived.notify_waiters();
+                self.signal(page, "ack", json!(client_ref)).await
+            }
+            Err(e) => {
+                let text = format!("Not saved: {e}. Your prompt is back.");
+                self.signal(page, "failed", json!({ "text": text })).await
+            }
+        };
+        kept?;
+        answer.map_err(|e| anyhow::anyhow!(e.message))
+    }
+
+    /// Stores a new annotation, also when its screenshot fails, and returns
+    /// the name the overlay gave it.
+    async fn keep(&self, page: &Page, raw: &str) -> anyhow::Result<String> {
         let p: Payload = serde_json::from_str(raw)?;
         let id = format!("a-{}", now_millis());
         let image = match self.capture_image(page, &p, &id).await {
@@ -1596,9 +1627,8 @@ impl Annotate {
                 None
             }
         };
-        let client_ref = p.client_ref.clone();
         let a = Annotation {
-            id: id.clone(),
+            id,
             created: now_millis(),
             status: "open".into(),
             url: p.url,
@@ -1629,18 +1659,8 @@ impl Annotate {
             files: Vec::new(),
             links: Vec::new(),
         };
-        let saved = self.save(&a);
-        if let Err(e) = &saved {
-            self.toast(page, &format!("Not saved: {}", e.message)).await;
-        }
-        self.push_state(page).await;
-        // The overlay hid itself for the screenshot; this tells it to come back.
-        self.signal(page, "ack", json!(client_ref))
-            .await
-            .map_err(|e| anyhow::anyhow!(e.message))?;
-        saved.map_err(|e| anyhow::anyhow!(e.message))?;
-        self.arrived.notify_waiters();
-        Ok(())
+        self.save(&a).map_err(|e| anyhow::anyhow!(e.message))?;
+        Ok(p.client_ref)
     }
 
     /// The selected area as WebP, scaled down when it would pass WebP's limit.
@@ -2039,7 +2059,7 @@ impl Annotate {
             ))
             .await
             .map_err(internal)?;
-            let info = Self::inspect_on(&page, selector).await?.ok_or_else(|| {
+            let info = self.inspect_on(&page, selector).await?.ok_or_else(|| {
                 ErrorData::invalid_params(format!("no element matches {selector}"), None)
             })?;
             let r: Rect = serde_json::from_value(info["rect"].clone()).map_err(internal)?;
@@ -2090,7 +2110,8 @@ impl Annotate {
         Parameters(args): Parameters<SelectorArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let page = self.current().await?;
-        let info = Self::inspect_on(&page, &args.selector)
+        let info = self
+            .inspect_on(&page, &args.selector)
             .await?
             .ok_or_else(|| {
                 ErrorData::invalid_params(format!("no element matches {}", args.selector), None)
