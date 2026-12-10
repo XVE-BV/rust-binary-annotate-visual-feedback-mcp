@@ -229,6 +229,8 @@ fn fit_scale(width: f64, height: f64, device_pixel_ratio: f64) -> f64 {
 
 const SAME_TREES: &str = " The project's git trees before and after your change are the same, so the change was outside what git tracks here (a nested repository, an ignored path, the database). Revert it from your note in messages. Then call resolve_annotation again.";
 
+const PRUNED: &str = " Git no longer has the snapshots of this work: they were in no commit, and its garbage collection removed them. So there is no diff to reverse: revert the change by hand, from your notes in messages.";
+
 /// How to undo a pin from its stretches of work: one diff each, newest first.
 fn undo_route(work: &[model::Work], alongside: &[&str]) -> String {
     let stretches: Vec<&model::Work> = work.iter().filter(|w| w.before != w.after).collect();
@@ -257,6 +259,17 @@ fn undo_route(work: &[model::Work], alongside: &[&str]) -> String {
 
 fn internal(e: impl std::fmt::Display) -> ErrorData {
     ErrorData::internal_error(e.to_string(), None)
+}
+
+/// A failed read or change of an annotation, for the caller. An id that names
+/// no pin is the caller's to fix; anything else went wrong in the store.
+fn store_error(id: &str, e: std::io::Error) -> ErrorData {
+    use std::io::ErrorKind::{InvalidInput, NotFound};
+    if matches!(e.kind(), NotFound | InvalidInput) {
+        ErrorData::invalid_params(format!("no annotation {id}"), None)
+    } else {
+        internal(format!("annotation {id}: {e}"))
+    }
 }
 
 fn text(s: impl Into<String>) -> CallToolResult {
@@ -594,8 +607,7 @@ impl Annotate {
     }
 
     fn load(&self, id: &str) -> Result<Annotation, ErrorData> {
-        store::load(&self.store, id)
-            .map_err(|_| ErrorData::invalid_params(format!("no annotation {id}"), None))
+        store::load(&self.store, id).map_err(|e| store_error(id, e))
     }
 
     fn save(&self, a: &Annotation) -> Result<(), ErrorData> {
@@ -612,7 +624,7 @@ impl Annotate {
         tokio::task::spawn_blocking(move || store::update(&dir, &key, change))
             .await
             .map_err(internal)?
-            .map_err(|e| internal(format!("updating {id}: {e}")))
+            .map_err(|e| store_error(id, e))
     }
 
     /// Check-and-set under the lock: saves only when `change` returns true.
@@ -625,7 +637,7 @@ impl Annotate {
         tokio::task::spawn_blocking(move || store::update_if(&dir, &key, change))
             .await
             .map_err(internal)?
-            .map_err(|e| internal(format!("updating {id}: {e}")))
+            .map_err(|e| store_error(id, e))
     }
 
     fn me(&self, agent: Option<&str>) -> Claim {
@@ -651,22 +663,34 @@ impl Annotate {
         model::load_all(&self.store)
     }
 
-    /// Deletes an annotation's JSON and image.
-    /// Deletes an annotation's JSON, image and claim.
-    fn remove(&self, a: &Annotation) {
-        let _ = std::fs::remove_file(self.store.join(format!("{}.json", a.id)));
-        if let Some(image) = &a.image {
-            let _ = std::fs::remove_file(self.store.join(image));
-        }
-        store::release(&self.store, &a.id);
-        store::forget_lock(&self.store, &a.id);
+    /// The pin's screenshot. A regular file only: a link put in the store
+    /// could point at any file on the machine.
+    fn image_of(&self, a: &Annotation) -> Option<Vec<u8>> {
+        let path = self.store.join(a.image.as_ref()?);
+        std::fs::symlink_metadata(&path)
+            .is_ok_and(|file| file.is_file())
+            .then(|| std::fs::read(&path).ok())
+            .flatten()
+    }
+
+    /// Deletes an annotation: its JSON, image, claim and lock file.
+    async fn remove(&self, id: &str) -> Result<(), ErrorData> {
+        let (dir, key) = (self.store.clone(), id.to_string());
+        tokio::task::spawn_blocking(move || store::remove(&dir, &key))
+            .await
+            .map_err(internal)?
+            .map_err(|e| store_error(id, e))
     }
 
     /// Deletes every annotation matching `pick`; returns how many.
-    fn remove_where(&self, pick: impl Fn(&Annotation) -> bool) -> usize {
-        let doomed: Vec<Annotation> = self.all().into_iter().filter(|a| pick(a)).collect();
-        doomed.iter().for_each(|a| self.remove(a));
-        doomed.len()
+    async fn remove_where(&self, pick: impl Fn(&Annotation) -> bool) -> usize {
+        let mut removed = 0;
+        for a in self.all().into_iter().filter(|a| pick(a)) {
+            if self.remove(&a.id).await.is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// Full annotation as text, plus its image. A user reply or Undo is called
@@ -694,9 +718,13 @@ impl Annotate {
                 .filter(|o| a.worked_alongside(o))
                 .map(|o| o.id.as_str())
                 .collect();
-            let how = if !a.work.is_empty() {
-                undo_route(&a.work, &alongside)
-            } else {
+            // Snapshots are in no commit: git's garbage collection drops old ones.
+            let (kept, pruned): (Vec<model::Work>, Vec<model::Work>) =
+                a.work.iter().cloned().partition(|w| {
+                    snapshot::has_tree(&self.root, &w.before)
+                        && snapshot::has_tree(&self.root, &w.after)
+                });
+            let how = if a.work.is_empty() {
                 // Pins resolved before stretches were recorded: one diff from the
                 // first pickup to the last resolve, which can hold unrelated edits.
                 match (&a.baseline, &a.after) {
@@ -706,6 +734,19 @@ impl Annotate {
                     ),
                     _ => " Revert the files and any database changes you made for it (your note in messages says what). Then call resolve_annotation again.".to_string(),
                 }
+            } else if pruned.is_empty() {
+                undo_route(&a.work, &alongside)
+            } else if kept.is_empty() {
+                format!(
+                    "{PRUNED} Undo any database changes you made too. Then call resolve_annotation again."
+                )
+            } else {
+                format!(
+                    "{PRUNED} That goes for {} of the {} stretches of work on this pin; the others follow.{}",
+                    pruned.len(),
+                    a.work.len(),
+                    undo_route(&kept, &alongside)
+                )
             };
             content.push(ContentBlock::text(format!(
                 "Undo requested on {}: the user wants your change reverted.{how}",
@@ -713,8 +754,7 @@ impl Annotate {
             )));
         } else if seen.is_follow_up() {
             let reply = seen
-                .messages
-                .last()
+                .follow_up()
                 .map(|m| m.text.as_str())
                 .unwrap_or_default();
             content.push(ContentBlock::text(format!(
@@ -744,9 +784,7 @@ impl Annotate {
                 content.push(ContentBlock::text(
                     serde_json::to_string_pretty(a).map_err(internal)?,
                 ));
-                if let Some(image) = &a.image
-                    && let Ok(bytes) = std::fs::read(self.store.join(image))
-                {
+                if let Some(bytes) = self.image_of(a) {
                     content.push(ContentBlock::image(B64.encode(bytes), "image/webp"));
                 }
             }
@@ -969,6 +1007,8 @@ impl Annotate {
     /// Replies and resolves belong to the session that has the annotation; one
     /// nobody has (or whose session stopped) is claimed on the way.
     fn ensure_mine(&self, id: &str) -> Result<(), ErrorData> {
+        // An id that names no pin gets no claim.
+        self.load(id)?;
         let me = self.me(None);
         let mine = match store::owner(&self.store, id, self.process) {
             Owner::Mine => true,
@@ -1165,8 +1205,9 @@ impl Annotate {
                 this.push_state(&p).await;
             }
         });
-        // A single-page app changing route (history.pushState, #fragment): same
-        // document, other page, so its own pins. The trash then clears the right ones.
+        // A single-page app changing route (history.pushState, a #/route): same
+        // document, other page, so its own pins (see page_key). The trash then
+        // clears the right ones.
         let mut routes = page
             .event_listener::<EventNavigatedWithinDocument>()
             .await
@@ -1373,7 +1414,8 @@ impl Annotate {
         match msg["type"].as_str() {
             Some("clear") => {
                 let url = msg["url"].as_str().unwrap_or_default();
-                self.remove_where(|a| page_key(&a.url) == page_key(url));
+                self.remove_where(|a| page_key(&a.url) == page_key(url))
+                    .await;
                 self.push_state(page).await;
             }
             Some("image") => {
@@ -1382,8 +1424,7 @@ impl Annotate {
                 let a = self
                     .load(msg["id"].as_str().unwrap_or_default())
                     .map_err(|e| anyhow::anyhow!(e.message))?;
-                if let Some(image) = &a.image {
-                    let bytes = tokio::fs::read(self.store.join(image)).await?;
+                if let Some(bytes) = self.image_of(&a) {
                     let value = json!({ "id": a.id, "src": format!("data:image/webp;base64,{}", B64.encode(bytes)) });
                     self.signal(page, "image", value)
                         .await
@@ -1644,7 +1685,7 @@ impl Annotate {
     }
 
     #[tool(
-        description = "Writes to the user in an annotation's thread (they see it when they open the pin): what you're doing, or a question. With question=true the pin turns purple until the user answers; the answer comes back through wait_for_annotation as a follow-up. Only for annotations your session has (or nobody has)."
+        description = "Writes to the user in an annotation's thread (they see it when they open the pin): what you're doing, or a question. With question=true the pin turns purple until the user answers; the answer comes back through wait_for_annotation as a follow-up. A question is refused while a reply from the user is waiting on that pin. Only for annotations your session has (or nobody has)."
     )]
     async fn reply_annotation(
         &self,
@@ -1652,15 +1693,32 @@ impl Annotate {
     ) -> Result<CallToolResult, ErrorData> {
         self.ensure_mine(&args.id)?;
         let question = args.question.unwrap_or(false);
-        let a = self
-            .update(&args.id, move |a| {
+        let asked = self
+            .update_if(&args.id, move |a| {
+                // A question would put the pin on hold over a reply the user
+                // sent and no agent has read: that one comes first.
+                if question && a.is_follow_up() {
+                    return false;
+                }
                 a.messages
                     .push(Message::new("claude", args.message, now_millis()));
                 if question {
                     a.status = "waiting".into();
                 }
+                true
             })
             .await?;
+        let Some(a) = asked else {
+            let a = self.load(&args.id)?;
+            let reply = a.follow_up().map(|m| m.text.as_str()).unwrap_or_default();
+            return Err(ErrorData::invalid_request(
+                format!(
+                    "{} is not put on hold for your question: the user replied while you worked: \"{reply}\". Call wait_for_annotation to pick it up as a follow-up first; it may be the answer.",
+                    a.id
+                ),
+                None,
+            ));
+        };
         self.push_current().await;
         Ok(text(if question {
             format!(
@@ -1721,11 +1779,7 @@ impl Annotate {
             .await?;
         let Some(a) = done else {
             let a = self.load(&args.id)?;
-            let reply = a
-                .messages
-                .last()
-                .map(|m| m.text.as_str())
-                .unwrap_or_default();
+            let reply = a.follow_up().map(|m| m.text.as_str()).unwrap_or_default();
             return Err(ErrorData::invalid_request(
                 format!(
                     "{} is not marked done: the user replied while you worked: \"{reply}\". Call wait_for_annotation to pick it up as a follow-up, handle it, then resolve.",
@@ -1795,7 +1849,7 @@ impl Annotate {
         Parameters(args): Parameters<IdArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let a = self.load(&args.id)?;
-        self.remove(&a);
+        self.remove(&a.id).await?;
         self.push_current().await;
         Ok(text(format!("{} deleted.", a.id)))
     }
@@ -1807,12 +1861,14 @@ impl Annotate {
         &self,
         Parameters(args): Parameters<ClearArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let n = self.remove_where(|a| {
-            args.url
-                .as_deref()
-                .is_none_or(|u| page_key(&a.url) == page_key(u))
-                && args.status.as_deref().is_none_or(|s| a.status == s)
-        });
+        let n = self
+            .remove_where(|a| {
+                args.url
+                    .as_deref()
+                    .is_none_or(|u| page_key(&a.url) == page_key(u))
+                    && args.status.as_deref().is_none_or(|s| a.status == s)
+            })
+            .await;
         self.push_current().await;
         Ok(text(format!("Deleted {n} annotation(s).")))
     }
@@ -2185,13 +2241,10 @@ fn ping_command(store: &std::path::Path, process: u32, agent: Option<&str>) -> S
 
 /// What an open annotation is, and the user's words for it.
 fn describe(a: &Annotation) -> (&'static str, &str) {
-    match a.messages.last() {
-        _ if a.undo_requested() => (
-            "undo requested on",
-            a.messages.last().map_or("", |m| m.text.as_str()),
-        ),
-        Some(m) if a.is_follow_up() => ("reply on", m.text.as_str()),
-        _ => ("new annotation", a.prompt.as_str()),
+    match a.follow_up() {
+        Some(m) if a.undo_requested() => ("undo requested on", m.text.as_str()),
+        Some(m) => ("reply on", m.text.as_str()),
+        None => ("new annotation", a.prompt.as_str()),
     }
 }
 
@@ -2562,5 +2615,88 @@ mod tests {
             texts(&other).contains("Welkom") && has_image(&other),
             "it never had this pin"
         );
+    }
+
+    #[tokio::test]
+    async fn claude_writing_in_the_thread_does_not_bury_an_unread_reply() {
+        let server = server_with_pin("buried");
+        server.take("a-1", None).await.unwrap().expect("free");
+        user_replies(&server, "Navy, not royal blue").await;
+        let say = |message: &str, question| {
+            server.reply_annotation(Parameters(ReplyArgs {
+                id: "a-1".into(),
+                message: message.into(),
+                question,
+            }))
+        };
+        let resolve = || {
+            server.resolve_annotation(Parameters(ResolveArgs {
+                id: "a-1".into(),
+                note: None,
+            }))
+        };
+        // Claude says something without having picked the reply up.
+        say("Changed to royal blue", None).await.unwrap();
+        let refused = resolve().await.unwrap_err();
+        assert!(refused.message.contains("Navy, not royal blue"));
+        // Nor does a question put the pin on hold over it.
+        let refused = say("Which blue?", Some(true)).await.unwrap_err();
+        assert!(refused.message.contains("Navy, not royal blue"));
+        // Once picked up, it is Claude's to finish.
+        server.take("a-1", None).await.unwrap().expect("ours");
+        resolve().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_planted_pin_reaches_no_file_outside_the_store() {
+        let server = server_with_pin("planted");
+        let secret = server.root.join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        let mut pin = serde_json::to_value(server.load("a-1").unwrap()).unwrap();
+        pin["image"] = "../secret.txt".into();
+        std::fs::write(server.store.join("a-1.json"), pin.to_string()).unwrap();
+        let id = || Parameters(IdArgs { id: "a-1".into() });
+        assert!(!has_image(&server.get_annotation(id()).await.unwrap()));
+        server.delete_annotation(id()).await.unwrap();
+        assert!(secret.exists() && !server.store.join("a-1.json").exists());
+    }
+
+    #[tokio::test]
+    async fn an_id_that_names_no_pin_is_refused_and_leaves_no_files() {
+        let server = server_with_pin("unknown-id");
+        let reply = ReplyArgs {
+            id: "a-999".into(),
+            message: "x".into(),
+            question: None,
+        };
+        let refused = server
+            .reply_annotation(Parameters(reply))
+            .await
+            .unwrap_err();
+        assert!(refused.message.contains("no annotation a-999"));
+        let left = std::fs::read_dir(&server.store)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("a-999"));
+        assert!(!left);
+    }
+
+    #[tokio::test]
+    async fn an_undo_says_so_when_git_no_longer_has_the_snapshots() {
+        let server = server_with_pin("pruned");
+        server
+            .update("a-1", |a| {
+                a.work.push(model::Work {
+                    before: "a".repeat(40),
+                    after: "b".repeat(40),
+                });
+                let undo = Message::new("user", "Undo this change, please.", 1);
+                a.messages.push(undo.action("undo"));
+            })
+            .await
+            .unwrap();
+        let undo = server.take("a-1", None).await.unwrap().expect("free");
+        assert!(texts(&undo).contains("Git no longer has the snapshots"));
+        assert!(!texts(&undo).contains("git diff"));
     }
 }

@@ -108,7 +108,13 @@ fn retry<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 pub fn load(dir: &Path, id: &str) -> io::Result<Annotation> {
     let path = file(dir, id, ".json")?;
     let raw = retry(|| fs::read_to_string(&path))?;
-    serde_json::from_str(&raw).map_err(io::Error::other)
+    let a: Annotation = serde_json::from_str(&raw).map_err(io::Error::other)?;
+    a.checked(id).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} describes another annotation", path.display()),
+        )
+    })
 }
 
 /// Writes through a temp file and a rename, so a reader never sees half a file.
@@ -125,9 +131,10 @@ pub fn save(dir: &Path, a: &Annotation) -> io::Result<()> {
 /// Holds an operating-system lock on `<id>.lock` until dropped (flock on
 /// Unix, LockFileEx on Windows; also between two handles in one process).
 ///
-/// The file itself is never deleted here: removing it while another process
-/// waits on it would let a third one create a fresh file, and the two would
-/// each hold a lock on a different file. Only deleting the annotation removes it.
+/// The file itself is never deleted while its annotation exists: removing it
+/// while another process waits on it would let a third one create a fresh
+/// file, and the two would each hold a lock on a different file. It goes
+/// once the annotation is gone, when there is nothing left to protect.
 struct Lock(fs::File);
 
 impl Lock {
@@ -167,10 +174,27 @@ impl Drop for Lock {
     }
 }
 
-/// Removes the lock file of a deleted annotation.
-pub fn forget_lock(dir: &Path, id: &str) {
+/// Removes the lock file of an annotation that is gone.
+fn forget_lock(dir: &Path, id: &str) {
     if let Ok(path) = file(dir, id, ".lock") {
         let _ = fs::remove_file(path);
+    }
+}
+
+/// An annotation and the lock on it. For an id that has no annotation (a
+/// mistyped one, a pin deleted a moment ago) the lock file made on the way
+/// is removed again, so nothing is left behind.
+fn locked(dir: &Path, id: &str) -> io::Result<(Lock, Annotation)> {
+    let lock = Lock::acquire(dir, id)?;
+    match load(dir, id) {
+        Ok(a) => Ok((lock, a)),
+        Err(e) => {
+            if e.kind() == io::ErrorKind::NotFound {
+                drop(lock);
+                forget_lock(dir, id);
+            }
+            Err(e)
+        }
     }
 }
 
@@ -180,8 +204,7 @@ pub fn update(
     id: &str,
     change: impl FnOnce(&mut Annotation),
 ) -> io::Result<Annotation> {
-    let _lock = Lock::acquire(dir, id)?;
-    let mut a = load(dir, id)?;
+    let (_lock, mut a) = locked(dir, id)?;
     change(&mut a);
     save(dir, &a)?;
     Ok(a)
@@ -194,13 +217,26 @@ pub fn update_if(
     id: &str,
     change: impl FnOnce(&mut Annotation) -> bool,
 ) -> io::Result<Option<Annotation>> {
-    let _lock = Lock::acquire(dir, id)?;
-    let mut a = load(dir, id)?;
+    let (_lock, mut a) = locked(dir, id)?;
     if !change(&mut a) {
         return Ok(None);
     }
     save(dir, &a)?;
     Ok(Some(a))
+}
+
+/// Deletes an annotation: its JSON, image and claim, then its lock file.
+/// Under the lock, so a reply or resolve that another session is in the
+/// middle of saving can't write the pin back.
+pub fn remove(dir: &Path, id: &str) -> io::Result<()> {
+    let json = file(dir, id, ".json")?;
+    let lock = Lock::acquire(dir, id)?;
+    let removed = retry(|| fs::remove_file(&json));
+    let _ = fs::remove_file(file(dir, id, ".webp")?);
+    release(dir, id);
+    drop(lock);
+    forget_lock(dir, id);
+    removed
 }
 
 pub fn claim_of(dir: &Path, id: &str) -> Option<Claim> {
@@ -573,6 +609,79 @@ mod tests {
         let parent = dir.parent().unwrap();
         assert!(!parent.join("escape.claim").exists() && !parent.join("escape.lock").exists());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_speaks_only_for_its_own_pin() {
+        let dir = temp_store("planted");
+        // What a cloned project could ship: a pin that points out of the store
+        // and hands git an option.
+        let mut planted = serde_json::to_value(annotation("a-1", "p")).unwrap();
+        planted["image"] = "../victim.txt".into();
+        planted["picked_up"] = "--output=pwned.txt".into();
+        planted["work"] = serde_json::json!([{ "before": "HEAD; rm -rf ~ #", "after": "x" }]);
+        fs::write(dir.join("a-1.json"), planted.to_string()).unwrap();
+        let a = load(&dir, "a-1").unwrap();
+        assert_eq!((a.image, a.picked_up, a.work.len()), (None, None, 0));
+        // A file that names another pin is nobody's: through it, a-2 would be
+        // saved over.
+        let other = serde_json::to_string(&annotation("a-2", "p")).unwrap();
+        fs::write(dir.join("a-3.json"), other).unwrap();
+        assert!(load(&dir, "a-3").is_err());
+        let all = crate::model::load_all(&dir);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].image, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_id_without_a_pin_leaves_nothing_behind() {
+        let dir = temp_store("unknown");
+        let missing = update(&dir, "a-999", |_| {}).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(update_if(&dir, "a-999", |_| true).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_removes_the_files_of_that_pin_and_no_other() {
+        let dir = temp_store("remove");
+        save(&dir, &annotation("a-1", "p")).unwrap();
+        fs::write(dir.join("a-1.webp"), b"webp").unwrap();
+        fs::write(dir.join("keep.txt"), b"keep").unwrap();
+        assert!(try_claim(&dir, "a-1", &claim("x", 1)).unwrap());
+        update(&dir, "a-1", |_| {}).unwrap();
+        assert!(dir.join("a-1.lock").exists());
+        remove(&dir, "a-1").unwrap();
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left, ["keep.txt"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_deleted_pin_stays_deleted_while_another_session_updates_it() {
+        let dir = temp_store("delete-race");
+        for round in 0..20 {
+            save(&dir, &annotation("a-1", "p")).unwrap();
+            let start = Arc::new(Barrier::new(2));
+            let (theirs, go) = (dir.clone(), start.clone());
+            let writer = std::thread::spawn(move || {
+                go.wait();
+                for _ in 0..50 {
+                    let _ = update(&theirs, "a-1", |a| a.prompt.push('x'));
+                }
+            });
+            start.wait();
+            remove(&dir, "a-1").unwrap();
+            writer.join().unwrap();
+            assert!(!dir.join("a-1.json").exists(), "round {round}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
