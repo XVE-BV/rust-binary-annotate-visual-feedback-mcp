@@ -1,0 +1,21 @@
+{
+  "name": "frontend",
+  "version": "0.3.6",
+  "description": "Visual feedback for Claude Code: draw a box or click an element on any web page (WordPress, Laravel, anything), type what to change, and Claude gets the prompt, a screenshot of the area, the element's HTML and styles, and where it comes from in the source.",
+  "author": {
+    "name": "XVE",
+    "url": "https://xve.be"
+  },
+  "homepage": "https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp",
+  "repository": "https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp",
+  "license": "MIT",
+  "keywords": [
+    "frontend",
+    "annotate",
+    "visual-feedback",
+    "mcp",
+    "browser",
+    "wordpress",
+    "laravel"
+  ]
+}

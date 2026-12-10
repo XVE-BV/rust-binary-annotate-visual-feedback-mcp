@@ -1,0 +1,6 @@
+{
+  "annotate": {
+    "command": "${CLAUDE_PLUGIN_ROOT}/bin/annotate",
+    "args": []
+  }
+}
