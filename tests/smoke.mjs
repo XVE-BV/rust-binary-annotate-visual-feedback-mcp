@@ -86,13 +86,15 @@ async function start(name, env = {}) {
   return { store, profile, call, child, exited };
 }
 
-/** Where the browser on this profile listens: Chromium writes it there. */
+/** Where the browser on this profile listens: Chromium writes it there, Dia one folder down. */
 async function devtools(profile, wait = 0) {
   for (const until = Date.now() + wait; ; await sleep(100)) {
-    try {
-      const [port, path] = readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').split('\n');
-      if (Number(port) && path) return { port: Number(port), path: path.trim() };
-    } catch {}
+    for (const dir of [profile, join(profile, 'User Data')]) {
+      try {
+        const [port, path] = readFileSync(join(dir, 'DevToolsActivePort'), 'utf8').split('\n');
+        if (Number(port) && path) return { port: Number(port), path: path.trim() };
+      } catch {}
+    }
     if (Date.now() >= until) return null;
   }
 }

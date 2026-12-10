@@ -339,11 +339,13 @@ fn install_hint() -> &'static str {
     }
 }
 
-/// Executables that are no Chromium browser, by the start of their name:
-/// Firefox and its forks, Safari, GNOME Web, and flatpak, which starts a
-/// sandboxed browser and takes no browser flags. Launching one of them
-/// would open a window annotate can neither drive nor close.
-const NOT_DRIVABLE: [&str; 7] = [
+/// Executables annotate doesn't launch as the default browser, by the start
+/// of their name: Firefox and its forks, Safari, GNOME Web, and flatpak,
+/// which starts a sandboxed browser and takes no browser flags. Launching
+/// one of them would open a window annotate can neither drive nor close.
+/// And Arc, which is Chromium but opens the user's own profile whatever
+/// --user-data-dir says.
+const NOT_DRIVABLE: [&str; 8] = [
     "firefox",
     "safari",
     "librewolf",
@@ -351,6 +353,7 @@ const NOT_DRIVABLE: [&str; 7] = [
     "zen",
     "epiphany",
     "flatpak",
+    "arc",
 ];
 
 fn can_be_driven(exe: &std::path::Path) -> bool {
@@ -1051,14 +1054,13 @@ impl Annotate {
             // The profile is in use, usually by the window of an annotate server
             // that was killed (a /mcp reconnect does that): take that window over.
             Err(launch) => self.running_browser().await.ok_or_else(|| {
-                let advice = match untested {
-                    Some(Untested::Default) => format!(
+                let advice = untested.map_or_else(String::new, |untested| {
+                    format!(
                         " If none is, {} may be a browser annotate can't drive. {}",
                         exe.display(),
-                        Untested::Default.advice()
-                    ),
-                    _ => String::new(),
-                };
+                        untested.advice()
+                    )
+                });
                 internal(format!(
                     "{launch}. If a browser window from an earlier annotate session is still open, close it and call open_page again.{advice}"
                 ))
@@ -1239,18 +1241,29 @@ impl Annotate {
             .is_some_and(|s| s.generation == generation)
     }
 
-    /// Whether a browser we launched runs on annotate's profile: Chrome writes
-    /// the DevTools path of the browser that uses a profile into that profile,
-    /// just after it reports the address.
+    /// Where a browser on annotate's profile writes its DevTools port and
+    /// path. Chrome writes `DevToolsActivePort` into the profile; Dia keeps
+    /// its profile one folder down, in `User Data`.
+    fn devtools_files(&self) -> [PathBuf; 2] {
+        [
+            self.profile.join("DevToolsActivePort"),
+            self.profile.join("User Data").join("DevToolsActivePort"),
+        ]
+    }
+
+    /// Whether a browser we launched runs on annotate's profile: the browser
+    /// that uses a profile writes its DevTools path there, just after it
+    /// reports the address.
     async fn on_own_profile(&self, browser: &Browser) -> bool {
-        let file = self.profile.join("DevToolsActivePort");
         for _ in 0..30 {
-            if let Ok(written) = tokio::fs::read_to_string(&file).await
-                && let Some(path) = written.lines().nth(1).map(str::trim)
-                && !path.is_empty()
-                && browser.websocket_address().ends_with(path)
-            {
-                return true;
+            for file in self.devtools_files() {
+                if let Ok(written) = tokio::fs::read_to_string(file).await
+                    && let Some(path) = written.lines().nth(1).map(str::trim)
+                    && !path.is_empty()
+                    && browser.websocket_address().ends_with(path)
+                {
+                    return true;
+                }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1258,16 +1271,21 @@ impl Annotate {
     }
 
     /// The browser a killed annotate server left running on this profile.
-    /// Chrome writes its DevTools port and path to `DevToolsActivePort`.
     async fn running_browser(&self) -> Option<(Browser, Handler)> {
-        let file = tokio::fs::read_to_string(self.profile.join("DevToolsActivePort"))
-            .await
-            .ok()?;
-        let mut lines = file.lines();
-        let (port, path) = (lines.next()?.trim(), lines.next()?.trim());
-        Browser::connect(format!("ws://127.0.0.1:{port}{path}"))
-            .await
-            .ok()
+        for file in self.devtools_files() {
+            let Ok(written) = tokio::fs::read_to_string(file).await else {
+                continue;
+            };
+            let mut lines = written.lines();
+            let (Some(port), Some(path)) = (lines.next(), lines.next()) else {
+                continue;
+            };
+            let address = format!("ws://127.0.0.1:{}{}", port.trim(), path.trim());
+            if let Ok(found) = Browser::connect(address).await {
+                return Some(found);
+            }
+        }
+        None
     }
 
     /// On a clean exit (Claude Code closed the session): close the window too.
@@ -2371,8 +2389,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (dia, chrome, gone) = (dir.join("Dia"), dir.join("chrome"), dir.join("gone"));
-        let (firefox, safari) = (dir.join("firefox"), dir.join("Safari"));
-        for exe in [&dia, &chrome, &firefox, &safari] {
+        let (firefox, safari, arc) = (dir.join("firefox"), dir.join("Safari"), dir.join("Arc"));
+        for exe in [&dia, &chrome, &firefox, &safari, &arc] {
             std::fs::write(exe, "").unwrap();
         }
 
@@ -2382,9 +2400,9 @@ mod tests {
         // None installed: the default browser, as an untested one.
         let default = pick_browser(None, vec![gone.clone()], || Some(dia.clone()));
         assert_eq!(default, Ok((dia, Some(Untested::Default))));
-        // Firefox and Safari can't be driven, and neither can a default that
-        // is gone: the same error as without one.
-        for other in [firefox, safari, gone.clone()] {
+        // Firefox and Safari can't be driven, Arc not on annotate's profile,
+        // and a default that is gone not at all: the same error as without one.
+        for other in [firefox, safari, arc, gone.clone()] {
             let none = pick_browser(None, vec![gone.clone()], || Some(other)).unwrap_err();
             assert!(none.contains("No browser found"));
         }
