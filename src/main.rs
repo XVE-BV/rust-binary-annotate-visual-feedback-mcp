@@ -343,9 +343,10 @@ fn install_hint() -> &'static str {
 /// of their name: Firefox and its forks, Safari, GNOME Web, and flatpak,
 /// which starts a sandboxed browser and takes no browser flags. Launching
 /// one of them would open a window annotate can neither drive nor close.
-/// And Arc, which is Chromium but opens the user's own profile whatever
-/// --user-data-dir says.
-const NOT_DRIVABLE: [&str; 8] = [
+/// And two that are Chromium: Arc opens the user's own profile whatever
+/// --user-data-dir says, and Dia shows only its sign-in on a new profile,
+/// with no page to look at or to screenshot.
+const NOT_DRIVABLE: [&str; 9] = [
     "firefox",
     "safari",
     "librewolf",
@@ -354,6 +355,7 @@ const NOT_DRIVABLE: [&str; 8] = [
     "epiphany",
     "flatpak",
     "arc",
+    "dia",
 ];
 
 fn can_be_driven(exe: &std::path::Path) -> bool {
@@ -393,7 +395,7 @@ fn pick_browser(
         return Ok((exe, Some(Untested::Default)));
     }
     Err(format!(
-        "No browser found that annotate can drive: it looks for Chrome, Edge, Chromium and Brave, then tries the system's default browser unless that is Firefox or Safari. Tell the user and let them choose: install one ({}), or set the ANNOTATE_BROWSER environment variable to the executable of another Chromium-based browser they have and restart Claude Code (other browsers are untested and may not open a window of their own). Then call open_page again.",
+        "No browser found that annotate can drive: it looks for Chrome, Edge, Chromium and Brave, then tries the system's default browser unless that is Firefox, Safari, Arc or Dia. Tell the user and let them choose: install one ({}), or set the ANNOTATE_BROWSER environment variable to the executable of another Chromium-based browser they have and restart Claude Code (other browsers are untested and may not open a window of their own). Then call open_page again.",
         install_hint()
     ))
 }
@@ -2388,9 +2390,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("annotate-default-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (dia, chrome, gone) = (dir.join("Dia"), dir.join("chrome"), dir.join("gone"));
-        let (firefox, safari, arc) = (dir.join("firefox"), dir.join("Safari"), dir.join("Arc"));
-        for exe in [&dia, &chrome, &firefox, &safari, &arc] {
+        let (vivaldi, chrome, gone) = (dir.join("vivaldi"), dir.join("chrome"), dir.join("gone"));
+        let others = ["firefox", "Safari", "Arc", "Dia"].map(|name| dir.join(name));
+        for exe in [&vivaldi, &chrome].into_iter().chain(&others) {
             std::fs::write(exe, "").unwrap();
         }
 
@@ -2398,11 +2400,11 @@ mod tests {
         let installed = pick_browser(None, vec![chrome.clone()], || panic!("not asked"));
         assert_eq!(installed, Ok((chrome, None)));
         // None installed: the default browser, as an untested one.
-        let default = pick_browser(None, vec![gone.clone()], || Some(dia.clone()));
-        assert_eq!(default, Ok((dia, Some(Untested::Default))));
-        // Firefox and Safari can't be driven, Arc not on annotate's profile,
-        // and a default that is gone not at all: the same error as without one.
-        for other in [firefox, safari, arc, gone.clone()] {
+        let default = pick_browser(None, vec![gone.clone()], || Some(vivaldi.clone()));
+        assert_eq!(default, Ok((vivaldi, Some(Untested::Default))));
+        // Not drivable (Firefox, Safari, Arc, Dia) or gone: the same error as
+        // without a default browser.
+        for other in others.into_iter().chain([gone.clone()]) {
             let none = pick_browser(None, vec![gone.clone()], || Some(other)).unwrap_err();
             assert!(none.contains("No browser found"));
         }
