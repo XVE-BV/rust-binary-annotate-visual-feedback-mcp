@@ -1,6 +1,6 @@
 [package]
 name = "annotate"
-version = "0.3.5"
+version = "0.3.6"
 edition = "2024"
 description = "Visual feedback for Claude Code: draw on a web page, type a prompt, Claude gets it over MCP with a screenshot and source hints."
 license = "MIT"

@@ -7,12 +7,13 @@ Working pins from the annotate window. The user points at things on a page; each
 
 START:
   open_page(url) → window opens; tell the user once: Alt+A, drag a box or click an element, type, Ctrl+Enter
+  └─ refused, "open in another Claude Code session" ⇒ that session has the window: don't retry, work the pins from here (wait_for_annotation)
   status → ping_command: run it as a background shell command, with `--agent <your name>` appended when you wait under a name. It waits as long as it takes and exits when a pin needs you; start it again after each pickup.
   wait_for_annotation(agent=<short role name>) → oldest pin for this session, claimed (amber); a reply on another named agent's pin waits a minute for that agent
   └─ "No new annotation yet" ⇒ stop calling it in a loop; the ping tells you when to come back
 
 PING (the background command) ended:
-  exit 0 ⇒ a pin needs you: wait_for_annotation, then start the ping again
+  exit 0 ⇒ a pin needs you (new, a reply, or left unfinished by a session that stopped): wait_for_annotation, then start the ping again
   exit 3 ⇒ its annotate server stopped (a /mcp reconnect): status → start that ping_command; status fails ⇒ ask the user to reconnect with /mcp
   exit 2 ⇒ only with an explicit --timeout: start it again
   stopped by Claude Code (low memory) ⇒ don't start it again; tell the user once that pins now come in with their next message to you

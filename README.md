@@ -25,7 +25,7 @@ In Claude Code (the plugin is called `frontend`; annotate is its first tool):
 /plugin install frontend@xve-claude-marketplace
 ```
 
-You need a Chromium-based browser. annotate looks for Google Chrome, Microsoft Edge, Chromium and Brave, in that order, and takes the first one it finds. With none of them installed it tries your system's default browser, unless that is one it can't drive: Firefox, Safari, Arc or Dia. To use another one, set `ANNOTATE_BROWSER` to its executable (on macOS the file inside the app, such as `/Applications/Chromium.app/Contents/MacOS/Chromium`). Vivaldi and Opera are untested: annotate needs a browser that opens a window with its own profile next to the one you already have open, and that speaks the Chrome DevTools Protocol. A default or named browser that starts without annotate's profile is closed again and reported, so your own tabs are never touched. annotate doesn't download a browser itself: when it finds none, Claude offers to install Chrome with `winget` or `brew` and does so once you say yes.
+You need a Chromium-based browser. annotate looks for Google Chrome, Microsoft Edge, Chromium and Brave, in that order, and takes the first one it finds. With none of them installed it uses your system's default browser when that is another build of one of those four, Vivaldi or Opera. Any other default (Firefox, Safari, Arc, Dia) is left alone. To use another one, set `ANNOTATE_BROWSER` to its executable (on macOS the file inside the app, such as `/Applications/Chromium.app/Contents/MacOS/Chromium`). Vivaldi and Opera are untested: annotate needs a browser that opens a window with its own profile next to the one you already have open, and that speaks the Chrome DevTools Protocol. A default or named browser that starts without annotate's profile is closed again and reported, so your own tabs are never touched. annotate doesn't download a browser itself: when it finds none, Claude offers to install Chrome with `winget` or `brew` and does so once you say yes.
 
 Dia and Arc were tried on GitHub's macOS and Windows runners in December 2026. Neither works out of the box:
 
@@ -62,7 +62,7 @@ Pins: blue is open, amber means Claude is on it, purple means Claude asked you s
 
 **Undo.** Each time Claude picks a pin up and marks it done, the server records the project's files as git trees, in a private index, so your staging area and history are untouched. On Undo, Claude gets the exact diff of each stretch of work on that pin, newest first; whatever changed between two stretches (your own commit, another pin) is in none of them. If other pins were worked on during a stretch, by any agent, its diff may hold their work too, and Claude is told to revert only its own lines. Database changes and changes outside git (a nested repository, an ignored path) are reverted from Claude's own notes.
 
-**Ping.** `annotate wait` exits as soon as there is something for this session: a new annotation, a reply or an Undo. Claude runs it in the background, so you don't have to tell it you sent something. It waits as long as it takes, and exits (code 3) once its server has stopped, after a `/mcp` reconnect for instance, so Claude starts the new server's ping instead. `status` shows the full command, and every tool result that ends a step says what comes next.
+**Ping.** `annotate wait` exits as soon as there is something for this session: a new annotation, a reply, an Undo, or a pin that a stopped session left unfinished. Claude runs it in the background, so you don't have to tell it you sent something. It waits as long as it takes, and exits (code 3) once its server has stopped, after a `/mcp` reconnect for instance, so Claude starts the new server's ping instead. `status` shows the full command, and every tool result that ends a step says what comes next.
 
 **When the ping can't run.** Claude Code stops background commands when the machine runs low on memory, and then waits for you. The plugin's prompt hook covers that gap: whenever you send Claude a message, `annotate pending` adds a line about any pins waiting in the window, so they come in with that message. It prints nothing when there are none, or when the project has no `.annotate` folder. To have pins picked up with nobody typing even on a busy machine, start Claude Code with `CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1`.
 
@@ -78,7 +78,7 @@ Several Claude Code sessions, or several agents in one session, can work through
 - **Changes don't collide.** Every change to a pin's file happens under an operating-system lock, which the system releases even when a server crashes.
 - **Related pins.** When an agent picks up a pin, it gets the pins that may overlap: the same element or area, the same source file, or files both changes touched. `link_annotations` records conflicts, duplicates, depends on and related; links show in both panels, and a pin with a conflict gets a red ring until you decide.
 
-One session owns the browser window, since the profile is shared. The other sessions work from the files, and the window shows their claims, replies and resolves within 1.5 seconds.
+One session has the browser window, since the profile is shared: `open_page` in a second session is refused for as long as the first one has it. The other sessions work from the files, and the window shows their claims, replies and resolves within 1.5 seconds.
 
 ## Source hints
 
@@ -93,7 +93,7 @@ A site can tell annotate where its HTML comes from, so Claude edits the right fi
 
 ## Privacy
 
-The overlay runs in an isolated script world, and the server talks to it only there. The page's own scripts, and session-replay tools, can't read your prompts, the threads or the screenshots, and can't forge pins. Source hints are added only on local environments and only for the annotate window. Annotations and screenshots stay in the project's `.annotate/` folder.
+The overlay's code and state are in an isolated script world, and the server talks to it only there. The page's own scripts, and session-replay tools, can't call it, read the threads and screenshots it holds, or forge pins. What you see of it sits in the page inside closed shadow roots, which the page's scripts can't look into, and the keys, text and clipboard events of a prompt or a reply are stopped before any listener of the page gets them. That keeps ordinary scripts and replay tools out. A page that sets out to watch its visitor still sees that the overlay is there and where the pointer goes, and can draw over it. Source hints are added only on local environments and only for the annotate window. Annotations and screenshots stay in the project's `.annotate/` folder.
 
 ## Tools
 
@@ -155,15 +155,15 @@ Tooling, as in our other Rust repositories:
 - [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`deny.toml`): advisories and the license allow list.
 - CI (`.github/workflows/ci.yml`):
   - format, then clippy on Linux and Windows, and the tests on Linux, Windows and macOS;
-  - after the tests, on all three, a smoke test with the runner's own Chrome: `tests/smoke.mjs` drives the built binary over MCP through the guide gate, the launch, a screenshot, a pin and a reply, the window closing with the server, and a named launcher on another profile being closed again. Locally: `cargo build`, then `node tests/smoke.mjs`;
+  - after the tests, on all three, a smoke test with the runner's own Chrome: `tests/smoke.mjs` drives the built binary over MCP through the guide gate, the launch, a screenshot, a pin and a reply. Then it puts a user at the overlay, with keys and clicks over DevTools: a prompt that arrives as a pin, the page's own key log staying empty, a prompt the server can't read coming back, resolve and inspect. It ends with a second session being refused the window, the window closing with the server, and a named launcher on another profile being closed again. Locally: `cargo build`, then `node tests/smoke.mjs`;
   - both macOS targets type-checked on Linux;
   - cargo-deny;
-  - `node --check` on `src/overlay.js` and `src/inspect.js`, which the binary embeds, so a syntax error would otherwise only show in the browser.
+  - `node --check` on `src/overlay.js`, which the binary embeds, so a syntax error would otherwise only show in the browser.
 
-  Actions are pinned to commit SHAs. Dependabot keeps them and the crates current, and auto-merges minor and patch action updates.
+  Actions are pinned to commit SHAs. Dependabot keeps them and the crates current. Minor and patch updates of GitHub's own actions are merged by `dependabot-auto-merge.yml` once CI has passed on them; crates and other people's actions wait for a person.
 
   To try a browser annotate doesn't look for, on a system you don't have: run the workflow by hand (Actions, CI, Run workflow) with the browser's path on the runner, the command that installs it, and the runner. The trial job runs the smoke test with that browser as `ANNOTATE_BROWSER`.
-- `.github/workflows/release.yml` checks that the Linux binaries run on an old system: they are static musl builds, and each one runs through `plugin/bin/annotate` in a Debian 11 container, where `annotate wait --timeout 0` must exit 2. This runs on every release, and on pull requests that touch `release.yml`, the launcher or `Cargo.lock`.
+- `.github/workflows/release.yml` checks that the Linux binaries run on an old system: they are static musl builds, and each one runs through `plugin/bin/annotate` in a Debian 11 container, where `annotate wait --timeout 0` must exit 2. This runs on every release, and on pull requests that touch `release.yml`, the launcher or `Cargo.lock`. Releases publish one at a time, and a rerun of an older tag leaves the `dist` branch as it is.
 
 ## Release
 
