@@ -2,6 +2,15 @@
 
 All notable changes are listed here. The release workflow adds each release's notes automatically.
 
+## v0.3.5 - 2026-12-10
+
+### What's Changed
+
+* Build(deps): bump actions/setup-node from 7.1.0 to 7.2.0 in the actions group by @dependabot[bot] in https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp/pull/15
+* Open issues: default browser, a launcher's browser closed, guide gate measured, smoke test in CI; 0.3.5 by @jonasvanderhaegen-xve in https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp/pull/23
+
+**Full Changelog**: https://github.com/XVE-BV/rust-binary-annotate-visual-feedback-mcp/compare/v0.3.4...v0.3.5
+
 ## v0.3.4 - 2026-12-03
 
 ### What's Changed
