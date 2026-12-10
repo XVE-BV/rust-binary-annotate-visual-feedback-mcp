@@ -302,6 +302,9 @@ async function main() {
   check(done.text.includes('marked done') && stored(id).status === 'done', 'resolve_annotation marks it done', done.error ?? done.text);
 
   await prompt("document.querySelector('form p')", 'In the form');
+  // Option+A on a Mac: the key A with Alt held, and it types a letter.
+  await at.key('å', 'KeyA', 65, ALT, 'å');
+  check(await at.page("sessionStorage.getItem('annotate-active') === '1'"), 'Option+A in a prompt is a letter, not the shortcut');
   await send();
   const inForm = await pickUp();
   check(inForm.text.includes('In the form.'), 'an element of a form with a control named "children" can be annotated', inForm.error ?? inForm.text);

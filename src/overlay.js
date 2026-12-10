@@ -411,13 +411,14 @@
 		// The shortest path from the element up that matches it and nothing else,
 		// so the pin, the server's inspect and Claude all find the same element.
 		function selectorFor(target) {
-			const count = (s) => { try { return document.querySelectorAll(s).length; } catch { return 0; } };
+			// One match, and it is the element that was picked.
+			const alone = (s) => { try { const all = document.querySelectorAll(s); return all.length === 1 && all[0] === target; } catch { return false; } };
 			const parts = [];
 			for (let el = target; el && el !== document.body && el !== html; el = dom.parent(el)) {
 				// An id names an element only when the page uses it once (a template
 				// loop repeats ids). getAttribute: el.id can be a form control named "id".
 				const id = dom.attr(el, 'id');
-				let part = id && count('#' + CSS.escape(id)) === 1 ? '#' + CSS.escape(id) : '';
+				let part = id && document.querySelectorAll('#' + CSS.escape(id)).length === 1 ? '#' + CSS.escape(id) : '';
 				if (!part) {
 					part = CSS.escape(dom.name(el));
 					const cls = [...dom.classes(el)].filter((c) => !/^wp-container-|^is-layout-/.test(c)).slice(0, 2);
@@ -427,7 +428,7 @@
 					if (same.length > 1) part += ':nth-of-type(' + (same.indexOf(el) + 1) + ')';
 				}
 				parts.unshift(part);
-				if (count(parts.join(' > ')) === 1) return parts.join(' > ');
+				if (alone(parts.join(' > '))) return parts.join(' > ');
 			}
 			// Every step down from <body>, each with its place among its siblings.
 			return ['body', ...parts].join(' > ');
@@ -516,7 +517,7 @@
 			const ref = 'r' + Date.now();
 			const payload = {
 				ref, prompt, mode, rect,
-				url: location.href, title: String(dom.title(document)).slice(0, 300).toWellFormed(),
+				url: location.href, title: dom.title(document).slice(0, 300).toWellFormed(),
 				scroll_x: scrollX, scroll_y: scrollY,
 				viewport_width: innerWidth, viewport_height: innerHeight, device_pixel_ratio: devicePixelRatio,
 				selector: selectorFor(el),
@@ -770,23 +771,23 @@
 			const at = mine ? root.activeElement : null;
 			if (e.type === 'input' && at === replyText) updateBusy();
 			if (e.type !== 'keydown') return;
+			// e.code: on macOS Option+A types "å", so e.key is never "a" there. In the
+			// prompt or the reply box that "å" is a letter, and not the shortcut.
+			const letter = (at === text || at === replyText) && e.key.toLowerCase() !== 'a';
+			if (e.altKey && e.code === 'KeyA' && !letter) { e.preventDefault(); setActive(!active); }
+			if (e.key === 'Escape' && !sel && (panelId || active)) {
+				// Ours: don't let it close a page dialog too.
+				e.preventDefault();
+				if (panelId) closePanel(); else setActive(false);
+			}
 			const sends = e.key === 'Enter' && (e.ctrlKey || e.metaKey);
 			if (at === text) {
 				if (sends) sendPrompt();
 				// preventDefault: inside a page's modal dialog, Escape would also close the dialog.
 				else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
 				else if (e.altKey && e.key.startsWith('Arrow')) { e.preventDefault(); adjust(e.key); }
-				return;
 			}
-			if (at === replyText && sends) { sendReply(); return; }
-			// e.code: on macOS Option+A types "å", so e.key is never "a" there. For
-			// the same reason not in the prompt or the reply box: there it is a letter.
-			if (e.altKey && e.code === 'KeyA' && at !== replyText) { e.preventDefault(); setActive(!active); }
-			if (e.key === 'Escape' && !sel && (panelId || active)) {
-				// Ours: don't let it close a page dialog too.
-				e.preventDefault();
-				if (panelId) closePanel(); else setActive(false);
-			}
+			if (at === replyText && sends) sendReply();
 		};
 		// Focus and clicks inside the overlay are its own: the page's handlers on
 		// the way back up (click-outside, focus tracking) must not see them.
