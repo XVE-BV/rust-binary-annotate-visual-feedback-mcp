@@ -6,10 +6,24 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    # With a browser filled in, a manual run also runs the trial job.
+    inputs:
+      browser:
+        description: "Trial: path on the runner of a browser annotate doesn't look for"
+        type: string
+      install:
+        description: "Trial: command that installs that browser (bash)"
+        type: string
+      os:
+        description: "Trial: the runner"
+        type: choice
+        default: macos-latest
+        options: [macos-latest, windows-latest, ubuntu-latest]
 
 concurrency:
   # event_name in the group: a push run must not cancel a manual run on the same ref.
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  # The trial inputs too, so trials of several browsers run side by side.
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ inputs.os }}-${{ inputs.browser }}
   cancel-in-progress: true
 
 permissions:
@@ -23,6 +37,9 @@ env:
 jobs:
   fmt:
     name: Format
+    # A trial run (a manual run with a browser filled in) runs only the trial
+    # job: the jobs that need this one are skipped with it.
+    if: inputs.browser == ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -31,6 +48,7 @@ jobs:
 
   js:
     name: Overlay JS syntax
+    if: inputs.browser == ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -86,6 +104,26 @@ jobs:
             target/
           key: ${{ runner.os }}-test-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: cargo test --locked
+      # The tests never launch a browser. The smoke test does: it drives the
+      # built binary over MCP with the runner's own Chrome (tests/smoke.mjs).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: cargo build --locked
+      # Chrome's sandbox needs unprivileged user namespaces, which Ubuntu
+      # restricts through AppArmor. --no-sandbox would test a browser that
+      # annotate never starts that way.
+      - name: Allow user namespaces
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Smoke test with a real browser
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a node tests/smoke.mjs
+          else
+            node tests/smoke.mjs
+          fi
 
   apple:
     # Both macOS targets, type-checked on Linux: nothing here needs the macOS
@@ -110,6 +148,7 @@ jobs:
 
   deny:
     name: Dependencies (cargo-deny)
+    if: inputs.browser == ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -122,3 +161,47 @@ jobs:
           curl -sSfL "https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VERSION}/cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
             | tar xz --strip-components=1 -C "$HOME/.cargo/bin"
       - run: cargo deny check
+
+  trial:
+    # Manual runs with a browser filled in: the smoke test with a browser
+    # annotate doesn't look for, on a runner where the install command put it.
+    # For browsers nobody at hand has, on systems nobody at hand has.
+    name: Trial (${{ inputs.browser }})
+    if: inputs.browser != ''
+    runs-on: ${{ inputs.os || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    env:
+      ANNOTATE_BROWSER: ${{ inputs.browser }}
+      INSTALL: ${{ inputs.install }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-test-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install the browser
+        if: inputs.install != ''
+        shell: bash
+        run: eval "$INSTALL"
+      - run: cargo build --locked
+      # Chrome's sandbox needs unprivileged user namespaces, which Ubuntu
+      # restricts through AppArmor. --no-sandbox would test a browser that
+      # annotate never starts that way.
+      - name: Allow user namespaces
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Smoke test with that browser
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a node tests/smoke.mjs
+          else
+            node tests/smoke.mjs
+          fi

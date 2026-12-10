@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 rmcp = { version = "3.12", features = ["server", "macros", "transport-io"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "sync", "time", "fs"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "sync", "time", "fs", "net"] }
 chromiumoxide = "0.9.1"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -19,6 +19,10 @@ base64 = "0.23"
 dirs = "7"
 anyhow = "1"
 notify = "9"
+
+[target.'cfg(windows)'.dependencies]
+# Reads the default browser from the registry. chromiumoxide brings it in already.
+windows-registry = "0.6"
 
 [profile.release]
 strip = true

@@ -25,7 +25,7 @@ In Claude Code (the plugin is called `frontend`; annotate is its first tool):
 /plugin install frontend@xve-claude-marketplace
 ```
 
-You need a Chromium-based browser. annotate looks for Google Chrome, Microsoft Edge, Chromium and Brave, in that order, and takes the first one it finds. To use another one, set `ANNOTATE_BROWSER` to its executable (on macOS the file inside the app, such as `/Applications/Chromium.app/Contents/MacOS/Chromium`). Arc, Dia, Vivaldi and Opera are untested: annotate needs a browser that opens a window with its own profile next to the one you already have open, and that speaks the Chrome DevTools Protocol. A browser you name that starts without annotate's profile is stopped again and reported, so your own tabs are never touched. Firefox and Safari don't work.
+You need a Chromium-based browser. annotate looks for Google Chrome, Microsoft Edge, Chromium and Brave, in that order, and takes the first one it finds. With none of them installed it tries your system's default browser, unless that is Firefox or Safari, which it can't drive. To use another one, set `ANNOTATE_BROWSER` to its executable (on macOS the file inside the app, such as `/Applications/Chromium.app/Contents/MacOS/Chromium`). Arc, Dia, Vivaldi and Opera are untested: annotate needs a browser that opens a window with its own profile next to the one you already have open, and that speaks the Chrome DevTools Protocol. A default or named browser that starts without annotate's profile is closed again and reported, so your own tabs are never touched. annotate doesn't download a browser itself: when it finds none, Claude offers to install Chrome with `winget` or `brew` and does so once you say yes.
 
 Binaries are built for Windows x64, macOS (Apple silicon and Intel) and Linux (x64 and arm64). The Linux ones are static, so they also run on older distributions (tested on Debian 11).
 
@@ -107,7 +107,7 @@ The overlay runs in an isolated script world, and the server talks to it only th
 | `highlight` | Points an element out to you ("this one?") |
 | `set_viewport` | Mobile, tablet or desktop size, or a custom one |
 | `reload_page`, `live_reload` | Reload after a change; live reload on or off |
-| `status` | Storage, the open page, counts per status, which agent holds which pin, the `annotate wait` command |
+| `status` | Storage, the browser annotate launches, the open page, counts per status, which agent holds which pin, the `annotate wait` command |
 
 ## Skills
 
@@ -121,13 +121,13 @@ The two served skills are the `skills/<name>/SKILL.md` files of this repository.
 
 To add one: a `skills/<name>/SKILL.md` whose frontmatter is exactly `name` and `description` (one line, at most 250 characters), plus a row in `src/skills.rs`. The tests fail when the two disagree.
 
-**The guide comes first.** Every tool but `guide` refuses with a `guide-gate` message until the session has read `feedback-loop-skill`: loaded as a skill, read as its resource, or returned by the `guide` tool. That way no agent works pins without knowing the loop (the ping instead of polling, the screenshot check, replies in the thread). The server's instructions say so up front. A `/mcp` reconnect starts a new server, which asks once more.
+**The guide comes first.** Every tool but `guide` refuses with a `guide-gate` message until the session has read `feedback-loop-skill`: loaded as a skill, read as its resource, or returned by the `guide` tool. That way no agent works pins without knowing the loop (the ping instead of polling, the screenshot check, replies in the thread). The server's instructions say so up front. Measured with Claude Code 2.1.341: an interactive session lists the served skills and reads `feedback-loop-skill` from the server at the moment Claude loads it, which opens the gate; `claude -p` doesn't list them, so there `guide` is the way in. A `/mcp` reconnect starts a new server, which asks once more: the gate keeps nothing on disk, and a reconnect costs one refused call.
 
 ## Storage and settings
 
 - **Annotations:** `<project>/.annotate/`, one JSON and one WebP per annotation, plus claims, locks, heartbeats and each server's snapshot index. The folder carries its own `.gitignore`. Claude Code starts the server in the project folder; set `ANNOTATE_DIR` to keep annotations elsewhere.
 - **Browser profile** with your logins: `%LOCALAPPDATA%\xve-annotate\profile` on Windows, the matching local data folder on macOS and Linux, shared by all projects. Set `ANNOTATE_PROFILE` to use another one, for example per client.
-- **Browser:** the first of Chrome, Edge, Chromium and Brave that is installed. Set `ANNOTATE_BROWSER` to the executable of another Chromium-based browser to use that one.
+- **Browser:** the first of Chrome, Edge, Chromium and Brave that is installed, else the system's default browser. An installed one keeps its place when another browser is the default: the profile holds your logins, and a profile opened by a different browser than the one that made it can lose them. Set `ANNOTATE_BROWSER` to the executable of another Chromium-based browser to use that one.
 - **A reconnect** (`/mcp`) kills the old server but leaves its window open; the next `open_page` takes that window over. When Claude Code ends a session normally, the window closes.
 
 ## Development
@@ -150,11 +150,14 @@ Tooling, as in our other Rust repositories:
 - [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`deny.toml`): advisories and the license allow list.
 - CI (`.github/workflows/ci.yml`):
   - format, then clippy on Linux and Windows, and the tests on Linux, Windows and macOS;
+  - after the tests, on all three, a smoke test with the runner's own Chrome: `tests/smoke.mjs` drives the built binary over MCP through the guide gate, the launch, a screenshot, a pin and a reply, the window closing with the server, and a named launcher on another profile being closed again. Locally: `cargo build`, then `node tests/smoke.mjs`;
   - both macOS targets type-checked on Linux;
   - cargo-deny;
   - `node --check` on `src/overlay.js` and `src/inspect.js`, which the binary embeds, so a syntax error would otherwise only show in the browser.
 
   Actions are pinned to commit SHAs. Dependabot keeps them and the crates current, and auto-merges minor and patch action updates.
+
+  To try a browser annotate doesn't look for, on a system you don't have: run the workflow by hand (Actions, CI, Run workflow) with the browser's path on the runner, the command that installs it, and the runner. The trial job runs the smoke test with that browser as `ANNOTATE_BROWSER`.
 - `.github/workflows/release.yml` checks that the Linux binaries run on an old system: they are static musl builds, and each one runs through `plugin/bin/annotate` in a Debian 11 container, where `annotate wait --timeout 0` must exit 2. This runs on every release, and on pull requests that touch `release.yml`, the launcher or `Cargo.lock`.
 
 ## Release

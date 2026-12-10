@@ -301,12 +301,81 @@ fn browser_candidates() -> Vec<PathBuf> {
     candidates
 }
 
-/// The browser to launch. `wanted` is $ANNOTATE_BROWSER: a browser the user
-/// names is used or is an error, never passed over for another one.
-fn pick_browser(wanted: Option<PathBuf>, candidates: Vec<PathBuf>) -> Result<PathBuf, String> {
+/// A browser annotate isn't tested with, by how it was found. It has to prove
+/// that it runs on annotate's profile before any tab is touched.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Untested {
+    /// $ANNOTATE_BROWSER names it.
+    Named,
+    /// The system's default browser, tried when none of the others is installed.
+    Default,
+}
+
+impl Untested {
+    /// What the user can do when this browser can't be used.
+    fn advice(self) -> String {
+        match self {
+            Untested::Named => {
+                "Tell the user to unset ANNOTATE_BROWSER or to name another browser.".into()
+            }
+            Untested::Default => format!(
+                "It is the system's default browser, tried because Chrome, Edge, Chromium and Brave are not installed. Tell the user and let them choose: install one of those ({}), or set ANNOTATE_BROWSER to the executable of another Chromium-based browser.",
+                install_hint()
+            ),
+        }
+    }
+}
+
+/// How to get a browser annotate is tested with, for the messages that ask
+/// for one. annotate downloads none itself: the system's package manager
+/// installs one and keeps it current, and Claude can run it after a yes.
+fn install_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "`brew install --cask google-chrome`; you can run that for them once they say yes"
+    } else if cfg!(windows) {
+        "`winget install Google.Chrome`; you can run that for them once they say yes"
+    } else {
+        "the chromium or google-chrome package of their distribution"
+    }
+}
+
+/// Executables that are no Chromium browser, by the start of their name:
+/// Firefox and its forks, Safari, GNOME Web, and flatpak, which starts a
+/// sandboxed browser and takes no browser flags. Launching one of them
+/// would open a window annotate can neither drive nor close.
+const NOT_DRIVABLE: [&str; 7] = [
+    "firefox",
+    "safari",
+    "librewolf",
+    "waterfox",
+    "zen",
+    "epiphany",
+    "flatpak",
+];
+
+fn can_be_driven(exe: &std::path::Path) -> bool {
+    let name = exe
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    !NOT_DRIVABLE.iter().any(|other| name.starts_with(other))
+}
+
+/// The browser to launch, and whether it is one annotate isn't tested with.
+/// `wanted` is $ANNOTATE_BROWSER: a browser the user names is used or is an
+/// error, never passed over for another one. `default` looks up the system's
+/// default browser, and is asked only when none of `candidates` is installed:
+/// those are tested, and a profile opened by a different browser than the one
+/// that made it can lose its logins, so an installed browser keeps its place.
+fn pick_browser(
+    wanted: Option<PathBuf>,
+    candidates: Vec<PathBuf>,
+    default: impl FnOnce() -> Option<PathBuf>,
+) -> Result<(PathBuf, Option<Untested>), String> {
     if let Some(exe) = wanted {
         return if exe.exists() {
-            Ok(exe)
+            Ok((exe, Some(Untested::Named)))
         } else {
             Err(format!(
                 "ANNOTATE_BROWSER is set to {}, which doesn't exist. It must be the executable of a Chromium-based browser (on macOS the file inside the app, like /Applications/Chromium.app/Contents/MacOS/Chromium). Tell the user.",
@@ -314,28 +383,151 @@ fn pick_browser(wanted: Option<PathBuf>, candidates: Vec<PathBuf>) -> Result<Pat
             ))
         };
     }
-    let install = if cfg!(target_os = "macos") {
-        "`brew install --cask google-chrome`"
-    } else if cfg!(windows) {
-        "`winget install Google.Chrome`"
-    } else {
-        "the google-chrome or chromium package"
-    };
-    candidates.into_iter().find(|p| p.exists()).ok_or_else(|| {
-        format!(
-            "No browser found that annotate can drive: it looks for Chrome, Edge, Chromium and Brave. Tell the user and let them choose: install one ({install}), or set the ANNOTATE_BROWSER environment variable to the executable of another Chromium-based browser they have and restart Claude Code (other browsers are untested and may not open a window of their own). Then call open_page again."
-        )
-    })
+    if let Some(exe) = candidates.into_iter().find(|p| p.exists()) {
+        return Ok((exe, None));
+    }
+    if let Some(exe) = default().filter(|exe| exe.exists() && can_be_driven(exe)) {
+        return Ok((exe, Some(Untested::Default)));
+    }
+    Err(format!(
+        "No browser found that annotate can drive: it looks for Chrome, Edge, Chromium and Brave, then tries the system's default browser unless that is Firefox or Safari. Tell the user and let them choose: install one ({}), or set the ANNOTATE_BROWSER environment variable to the executable of another Chromium-based browser they have and restart Claude Code (other browsers are untested and may not open a window of their own). Then call open_page again.",
+        install_hint()
+    ))
 }
 
-fn browser_executable() -> Result<PathBuf, String> {
+fn browser_executable() -> Result<(PathBuf, Option<Untested>), String> {
     let mut candidates = browser_candidates();
     // On the PATH, or where the Windows registry says Chrome is.
     candidates.extend(chromiumoxide::detection::default_executable(Default::default()).ok());
     pick_browser(
         std::env::var_os("ANNOTATE_BROWSER").map(PathBuf::from),
         candidates,
+        default_browser,
     )
+}
+
+/// The browser the system opens https links with. On Windows the user's
+/// choice names a class, and the class has the command that opens a link.
+#[cfg(windows)]
+fn default_browser() -> Option<PathBuf> {
+    use windows_registry::{CLASSES_ROOT, CURRENT_USER};
+    let class = CURRENT_USER
+        .open(r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice")
+        .and_then(|key| key.get_string("ProgId"))
+        .ok()?;
+    let command = CLASSES_ROOT
+        .open(format!(r"{class}\shell\open\command"))
+        .and_then(|key| key.get_string(""))
+        .ok()?;
+    command_executable(&command)
+}
+
+/// The executable in a Windows open command, such as
+/// `"C:\Program Files\Google\Chrome\Application\chrome.exe" --single-argument %1`.
+#[cfg(windows)]
+fn command_executable(command: &str) -> Option<PathBuf> {
+    let command = command.trim();
+    let exe = match command.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        // Not quoted: the path runs up to its .exe, spaces included.
+        None => &command[..command.to_ascii_lowercase().find(".exe")? + 4],
+    };
+    Some(PathBuf::from(exe))
+}
+
+/// The browser the system opens https links with. On macOS LaunchServices
+/// knows the app, and the app's bundle names its executable; JavaScript for
+/// Automation reaches both.
+#[cfg(target_os = "macos")]
+fn default_browser() -> Option<PathBuf> {
+    const SCRIPT: &str = r#"ObjC.import("AppKit"); $.NSBundle.bundleWithURL($.NSWorkspace.sharedWorkspace.URLForApplicationToOpenURL($.NSURL.URLWithString("https://example.com"))).executablePath.js"#;
+    let found = std::process::Command::new("osascript")
+        .args(["-l", "JavaScript", "-e", SCRIPT])
+        .output()
+        .ok()?;
+    let path = String::from_utf8(found.stdout).ok()?;
+    Some(PathBuf::from(path.trim())).filter(|exe| exe.is_absolute())
+}
+
+/// The browser the system opens https links with. On Linux xdg-settings names
+/// a desktop entry, such as vivaldi-stable.desktop, whose Exec line names the
+/// program.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn default_browser() -> Option<PathBuf> {
+    let asked = std::process::Command::new("xdg-settings")
+        .args(["get", "default-web-browser"])
+        .output()
+        .ok()?;
+    let entry = String::from_utf8(asked.stdout).ok()?;
+    let shared =
+        std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let file = dirs::data_dir()
+        .into_iter()
+        .chain(std::env::split_paths(&shared))
+        .map(|dir| dir.join("applications").join(entry.trim()))
+        .find(|file| file.is_file())?;
+    let program = desktop_executable(&std::fs::read_to_string(file).ok()?)?;
+    if program.is_absolute() {
+        return Some(program);
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(&program))
+        .find(|exe| exe.is_file())
+}
+
+/// The program in a desktop entry's first Exec line, such as
+/// `Exec=/usr/bin/vivaldi-stable %U` or, for a snap,
+/// `Exec=env BAMF_DESKTOP_FILE_HINT=… /snap/bin/chromium %U`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn desktop_executable(entry: &str) -> Option<PathBuf> {
+    let exec = entry.lines().find_map(|line| line.strip_prefix("Exec="))?;
+    let program = match exec.trim_start().strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        None => exec
+            .split_whitespace()
+            .find(|word| *word != "env" && !word.contains('='))?,
+    };
+    Some(PathBuf::from(program))
+}
+
+/// Closes a browser annotate launched and can't use. Killing it is not
+/// enough: that ends the process annotate started, and when that is a
+/// launcher (a shell wrapper, a snap) the browser it started stays open. So
+/// the browser is asked to close over DevTools, and killed only when it
+/// doesn't. True once the browser is gone.
+async fn stop(mut browser: Browser, mut handler: Handler) -> bool {
+    // ws://127.0.0.1:<port>/devtools/browser/<id>
+    let address = browser
+        .websocket_address()
+        .split('/')
+        .nth(2)
+        .unwrap_or_default()
+        .to_owned();
+    // The request goes out through the handler, which ends at the answer.
+    let asked = async {
+        tokio::join!(browser.close(), async {
+            while handler.next().await.is_some() {}
+        })
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(3), asked).await;
+    if gone(&address, 10).await {
+        return true;
+    }
+    let _ = browser.kill().await;
+    gone(&address, 3).await
+}
+
+/// Whether the browser that listened at `address` (host:port) is gone: a
+/// connection there is refused. Looks for up to `secs` seconds.
+async fn gone(address: &str, secs: u64) -> bool {
+    let until = tokio::time::Instant::now() + Duration::from_secs(secs);
+    while tokio::time::Instant::now() < until {
+        match tokio::net::TcpStream::connect(address).await {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return true,
+            _ => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    false
 }
 
 impl Annotate {
@@ -825,8 +1017,7 @@ impl Annotate {
                 let _ = tokio::time::timeout(Duration::from_secs(3), dead.browser.close()).await;
             }
         }
-        let exe = browser_executable().map_err(internal)?;
-        let named = std::env::var_os("ANNOTATE_BROWSER").is_some();
+        let (exe, untested) = browser_executable().map_err(internal)?;
         let config = BrowserConfig::builder()
             .chrome_executable(&exe)
             .with_head()
@@ -837,15 +1028,22 @@ impl Annotate {
             .build()
             .map_err(internal)?;
         let (browser, mut handler) = match Browser::launch(config).await {
-            Ok((mut browser, handler)) => {
-                // A browser the user named is untested. One that ignores
-                // --user-data-dir shows the user's own tabs, and the cleanup
-                // below closes the tabs it finds: stop it instead.
-                if named && !self.on_own_profile(&browser).await {
-                    let _ = browser.kill().await;
+            Ok((browser, handler)) => {
+                // An untested browser may ignore --user-data-dir and show the
+                // user's own tabs, and the cleanup below closes the tabs it
+                // finds: close that browser instead.
+                if let Some(untested) = untested
+                    && !self.on_own_profile(&browser).await
+                {
+                    let closed = if stop(browser, handler).await {
+                        " and closed it again"
+                    } else {
+                        ", and could not close it: its window is still open, with a debugging port. Tell the user to close that window"
+                    };
                     return Err(internal(format!(
-                        "{} did not start with annotate's own profile, so annotate can't use it and stopped it again. Tell the user to unset ANNOTATE_BROWSER or to name another browser.",
-                        exe.display()
+                        "{} did not start with annotate's own profile, so annotate can't use it{closed}. {}",
+                        exe.display(),
+                        untested.advice()
                     )));
                 }
                 (browser, handler)
@@ -853,8 +1051,16 @@ impl Annotate {
             // The profile is in use, usually by the window of an annotate server
             // that was killed (a /mcp reconnect does that): take that window over.
             Err(launch) => self.running_browser().await.ok_or_else(|| {
+                let advice = match untested {
+                    Some(Untested::Default) => format!(
+                        " If none is, {} may be a browser annotate can't drive. {}",
+                        exe.display(),
+                        Untested::Default.advice()
+                    ),
+                    _ => String::new(),
+                };
                 internal(format!(
-                    "{launch}. If a browser window from an earlier annotate session is still open, close it and call open_page again."
+                    "{launch}. If a browser window from an earlier annotate session is still open, close it and call open_page again.{advice}"
                 ))
             })?,
         };
@@ -1757,7 +1963,7 @@ impl Annotate {
     }
 
     #[tool(
-        description = "Shows where annotations are stored, whether the annotate window is open and on which page, whether live reload is on, how many annotations there are per status, which agents hold which pins, and the command that pings you about new ones."
+        description = "Shows where annotations are stored, which browser annotate launches, whether the annotate window is open and on which page, whether live reload is on, how many annotations there are per status, which agents hold which pins, and the command that pings you about new ones."
     )]
     async fn status(&self) -> Result<CallToolResult, ErrorData> {
         let all = self.all();
@@ -1785,6 +1991,7 @@ impl Annotate {
         Ok(text(
             serde_json::to_string_pretty(&json!({
                 "storage": self.store, "watching": self.root, "browser_profile": self.profile,
+                "browser": browser_executable().ok().map(|(exe, _)| exe),
                 "window_open": page.is_some(), "page": page, "live_reload": self.live.load(Ordering::Relaxed),
                 "agent": self.agent, "claims": claims,
                 "annotations": { "open": count("open"), "doing": count("doing"), "waiting": count("waiting"), "done": count("done"), "approved": count("approved") },
@@ -2144,18 +2351,92 @@ mod tests {
         std::fs::write(&dia, "").unwrap();
         std::fs::write(&chrome, "").unwrap();
 
-        // Named by the user: it wins over what is installed.
-        let named = pick_browser(Some(dia.clone()), vec![chrome.clone()]);
-        assert_eq!(named, Ok(dia));
+        // Named by the user: it wins over what is installed, and is untested.
+        let named = pick_browser(Some(dia.clone()), vec![chrome.clone()], || None);
+        assert_eq!(named, Ok((dia, Some(Untested::Named))));
         // A wrong path is reported, not passed over for another browser.
-        let wrong = pick_browser(Some(gone.clone()), vec![chrome.clone()]).unwrap_err();
+        let wrong = pick_browser(Some(gone.clone()), vec![chrome.clone()], || None).unwrap_err();
         assert!(wrong.contains("gone") && wrong.contains("ANNOTATE_BROWSER"));
         // Not named: the first one that is installed.
-        let found = pick_browser(None, vec![gone.clone(), chrome.clone()]);
-        assert_eq!(found, Ok(chrome));
+        let found = pick_browser(None, vec![gone.clone(), chrome.clone()], || None);
+        assert_eq!(found, Ok((chrome, None)));
         // Nothing installed: the error says what to do about it.
-        let none = pick_browser(None, vec![gone]).unwrap_err();
+        let none = pick_browser(None, vec![gone], || None).unwrap_err();
         assert!(none.contains("install") && none.contains("ANNOTATE_BROWSER"));
+    }
+
+    #[test]
+    fn the_default_browser_is_tried_when_none_is_installed() {
+        let dir = std::env::temp_dir().join(format!("annotate-default-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (dia, chrome, gone) = (dir.join("Dia"), dir.join("chrome"), dir.join("gone"));
+        let (firefox, safari) = (dir.join("firefox"), dir.join("Safari"));
+        for exe in [&dia, &chrome, &firefox, &safari] {
+            std::fs::write(exe, "").unwrap();
+        }
+
+        // An installed browser keeps its place: the default isn't looked up.
+        let installed = pick_browser(None, vec![chrome.clone()], || panic!("not asked"));
+        assert_eq!(installed, Ok((chrome, None)));
+        // None installed: the default browser, as an untested one.
+        let default = pick_browser(None, vec![gone.clone()], || Some(dia.clone()));
+        assert_eq!(default, Ok((dia, Some(Untested::Default))));
+        // Firefox and Safari can't be driven, and neither can a default that
+        // is gone: the same error as without one.
+        for other in [firefox, safari, gone.clone()] {
+            let none = pick_browser(None, vec![gone.clone()], || Some(other)).unwrap_err();
+            assert!(none.contains("No browser found"));
+        }
+    }
+
+    /// The lookup runs on the machine that runs the tests. Only macOS is sure
+    /// to have a default browser: Safari comes with it.
+    #[test]
+    fn the_default_browser_is_looked_up() {
+        let default = default_browser();
+        eprintln!("default browser: {default:?}");
+        if cfg!(target_os = "macos") {
+            assert!(default.is_some_and(|exe| exe.is_file()));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_open_command_names_its_executable() {
+        let exe = |command| command_executable(command).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(
+            exe(r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --single-argument %1"#),
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".into())
+        );
+        assert_eq!(
+            exe(r#"C:\Program Files\Mozilla Firefox\firefox.exe -osint -url "%1""#),
+            Some(r"C:\Program Files\Mozilla Firefox\firefox.exe".into())
+        );
+        assert_eq!(exe("rundll32 url.dll,FileProtocolHandler %1"), None);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_desktop_entry_names_its_program() {
+        let program = |entry| desktop_executable(entry).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(
+            program(
+                "[Desktop Entry]\nName=Vivaldi\nExec=/usr/bin/vivaldi-stable %U\n\n[Desktop Action new-window]\nExec=/usr/bin/vivaldi-stable --new-window\n"
+            ),
+            Some("/usr/bin/vivaldi-stable".into())
+        );
+        assert_eq!(
+            program(
+                "Exec=env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/chromium_chromium.desktop /snap/bin/chromium %U"
+            ),
+            Some("/snap/bin/chromium".into())
+        );
+        assert_eq!(
+            program("Exec=\"/opt/My Browser/browser\" %U"),
+            Some("/opt/My Browser/browser".into())
+        );
+        assert_eq!(program("[Desktop Entry]\nName=Nothing to run\n"), None);
     }
 
     #[test]

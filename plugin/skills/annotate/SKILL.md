@@ -8,7 +8,7 @@ Start an annotate session. URL from the user: $ARGUMENTS
 
 1. Load `feedback-loop-skill` and follow it for everything after this file. The annotate tools refuse ("guide-gate") until this session has read it.
    ├─ listed as a skill of this plugin's MCP server (name ends in `:feedback-loop-skill`) ⇒ invoke it
-   ├─ not listed (older Claude Code) ⇒ call the annotate tool `guide`: it returns the same text
+   ├─ not listed (older Claude Code, or a `claude -p` run) ⇒ call the annotate tool `guide`: it returns the same text
    └─ a tool still answers "guide-gate" (also after a /mcp reconnect) ⇒ call `guide` once, then retry
 2. Pick the page:
    ├─ URL given ⇒ that one
