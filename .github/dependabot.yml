@@ -18,6 +18,13 @@ updates:
       interval: "weekly"
     open-pull-requests-limit: 10
     groups:
-      actions:
+      # GitHub's own actions: the auto-merge workflow takes their minor and
+      # patch updates once CI has passed.
+      github:
+        patterns:
+          - "actions/*"
+          - "github/*"
+      # Other people's actions: a person reads what changed first.
+      others:
         patterns:
           - "*"

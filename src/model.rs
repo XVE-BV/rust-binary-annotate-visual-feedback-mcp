@@ -143,6 +143,26 @@ pub fn inverse(relation: &str) -> Option<&'static str> {
 pub const REPLY_HELD_MS: u64 = 60_000;
 
 impl Annotation {
+    /// The pin as the file `<id>.json` may describe it; None when the file
+    /// names another id (a copy, a file someone put there). The store folder
+    /// can come with a cloned project, so what a file says about other files
+    /// and about git is checked here, once, for every reader: the image is
+    /// `<id>.webp` or nothing, and the trees are git object ids. No path and
+    /// no git option written in a file is ever used.
+    pub fn checked(mut self, id: &str) -> Option<Self> {
+        if self.id != id || !crate::store::valid_id(id) {
+            return None;
+        }
+        let own_image = format!("{id}.webp");
+        self.image = self.image.filter(|image| *image == own_image);
+        let tree = |id: &String| crate::snapshot::is_tree_id(id);
+        self.baseline = self.baseline.filter(tree);
+        self.after = self.after.filter(tree);
+        self.picked_up = self.picked_up.filter(tree);
+        self.work.retain(|w| tree(&w.before) && tree(&w.after));
+        Some(self)
+    }
+
     /// Whether `caller`, a named agent in the session that has this pin, should
     /// leave this reply or Undo to the named agent that worked on the pin, for
     /// now. Unnamed callers, and pins of the session's default agent, are never held.
@@ -152,22 +172,29 @@ impl Annotation {
         };
         owner != caller
             && owner != session_default
-            && self.is_follow_up()
             && self
-                .messages
-                .last()
+                .follow_up()
                 .is_some_and(|m| now < m.at.saturating_add(REPLY_HELD_MS))
+    }
+
+    /// The user's latest reply or Undo that no agent has been given yet, on a
+    /// pin that waits for one. A pickup is what makes it read: Claude writing
+    /// in the thread after it does not, so it stays a follow-up until then.
+    pub fn follow_up(&self) -> Option<&Message> {
+        let unread = |m: &&Message| m.from == "user" && m.read_at.is_none();
+        (self.status == "open")
+            .then(|| self.messages.iter().rev().find(unread))
+            .flatten()
     }
 
     /// True when the user answered and Claude hasn't seen it yet.
     pub fn is_follow_up(&self) -> bool {
-        self.status == "open" && self.messages.last().is_some_and(|m| m.from == "user")
+        self.follow_up().is_some()
     }
 
     /// The user pressed Undo on Claude's change.
     pub fn undo_requested(&self) -> bool {
-        self.is_follow_up()
-            && self.messages.last().and_then(|m| m.action.as_deref()) == Some("undo")
+        self.follow_up().and_then(|m| m.action.as_deref()) == Some("undo")
     }
 
     /// The pin for an agent that was given it before: which one it is, and
@@ -314,23 +341,36 @@ pub struct Payload {
     pub styles: Value,
 }
 
-/// Every annotation in a store folder, oldest first. Unreadable files are skipped.
+/// Every annotation in a store folder, oldest first. Files that can't be read,
+/// or that don't describe their own pin (see `Annotation::checked`), are skipped.
 pub fn load_all(store: &std::path::Path) -> Vec<Annotation> {
     let mut list: Vec<Annotation> = std::fs::read_dir(store)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-        .filter_map(|raw| serde_json::from_str(&raw).ok())
+        .filter_map(|e| {
+            let path = e.path();
+            if path.extension()? != "json" {
+                return None;
+            }
+            let raw = std::fs::read_to_string(&path).ok()?;
+            let a: Annotation = serde_json::from_str(&raw).ok()?;
+            a.checked(path.file_stem()?.to_str()?)
+        })
         .collect();
     list.sort_by_key(|a: &Annotation| a.created);
     list
 }
 
-/// Pages are matched without their #fragment.
+/// What counts as one page: the URL without its #fragment, which only names
+/// a spot on it. Unless the fragment is a route (`#/cart`, `#!/cart`): a
+/// single-page app with a hash router shows another page there.
 pub fn page_key(url: &str) -> &str {
-    url.split('#').next().unwrap_or(url)
+    match url.split_once('#') {
+        Some((_, route)) if route.starts_with('/') || route.starts_with("!/") => url,
+        Some((page, _)) => page,
+        None => url,
+    }
 }
 
 /// The most specific source hint: the nearest data-annotate-source, else the page template.
@@ -349,12 +389,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn page_key_ignores_the_fragment() {
+    fn page_key_ignores_the_fragment_unless_it_is_a_route() {
         assert_eq!(
             page_key("https://site.test/about/#team"),
             "https://site.test/about/"
         );
         assert_eq!(page_key("https://site.test/"), "https://site.test/");
+        // A hash router: each route is a page of its own.
+        assert_eq!(
+            page_key("https://app.test/#/cart"),
+            "https://app.test/#/cart"
+        );
+        assert_eq!(
+            page_key("https://app.test/#!/cart"),
+            "https://app.test/#!/cart"
+        );
+        assert_ne!(
+            page_key("https://app.test/#/cart"),
+            page_key("https://app.test/#/checkout")
+        );
     }
 
     #[test]

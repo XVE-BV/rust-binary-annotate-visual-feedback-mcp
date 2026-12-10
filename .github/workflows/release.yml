@@ -144,6 +144,11 @@ jobs:
     needs: [verify, build, build-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # One release publishes at a time: two tags pushed together would race
+    # for the dist branch and the changelog.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -169,6 +174,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # The marketplace installs what dist holds, and a rerun of an older
+          # release would put that release's plugin back there.
+          newest=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||' | sort -V | tail -n 1)
+          if [ "$newest" != "$GITHUB_REF_NAME" ]; then
+            echo "::notice::$GITHUB_REF_NAME is not the newest release ($newest): dist stays as it is"
+            exit 0
+          fi
           version="${GITHUB_REF_NAME#v}"
           dist="$RUNNER_TEMP/dist"
           cp -r plugin "$dist"

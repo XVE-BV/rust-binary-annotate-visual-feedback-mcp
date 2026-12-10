@@ -1,14 +1,20 @@
 // Annotate overlay. Injected by the annotate MCP server into every page of its
-// browser window, in an isolated script world, so the page's own scripts can't
-// see it. Drag = select an area, click = select an element, then type a prompt.
+// browser window, in an isolated script world: the page's own scripts can't
+// reach its code or its state. Drag = select an area, click = select an
+// element, then type a prompt.
 // Ctrl+click cycles through stacked elements; Alt+arrows adjust the pick.
 // Pins open a side panel with the screenshot, the request and the conversation.
 //
 // Talking to the server: window.__annotate(json) sends, a binding that exists
 // only in this isolated world; the server answers by calling
-// __annotateReceive(name, value), in this world too. Nothing goes through the
-// page's DOM, so the page's own scripts can't read the prompts, threads and
-// screenshots, or forge pins.
+// __annotateReceive(name, value), in this world too. The page's scripts can
+// call neither, so they can't forge pins or listen in.
+//
+// What the user sees is in the page's document all the same, in two closed
+// shadow roots. The page can tell that the overlay is there and that the
+// pointer is on it, and it can cover or remove it. It can't look inside, and
+// what is typed into a prompt or a reply is stopped before any listener of
+// the page runs (see the listeners below).
 (() => {
 	// Top frame only: a same-origin iframe (the Site Editor canvas, a preview)
 	// would get its own dock, and its annotations would carry the frame's URL
@@ -43,10 +49,111 @@
 		'font-weight', 'line-height', 'color', 'background-color', 'border', 'border-radius', 'gap', 'text-align'];
 	const send = (msg) => window.__annotate(JSON.stringify(msg));
 
+	// Properties of the page's elements are read with the prototype's own getters
+	// and methods. On a <form>, a control named "children", "attributes" or
+	// "parentElement" hides the property of that name, and <img name="title">
+	// does the same to document.title.
+	const getter = (proto, name) => {
+		const { get } = Object.getOwnPropertyDescriptor(proto, name);
+		return (node) => get.call(node);
+	};
+	const method = (proto, name) => (node, ...args) => proto[name].call(node, ...args);
+	const innerText = getter(HTMLElement.prototype, 'innerText');
+	const dom = {
+		parent: getter(Node.prototype, 'parentElement'),
+		children: getter(Element.prototype, 'children'),
+		first: getter(Element.prototype, 'firstElementChild'),
+		before: getter(Element.prototype, 'previousElementSibling'),
+		after: getter(Element.prototype, 'nextElementSibling'),
+		attributes: getter(Element.prototype, 'attributes'),
+		classes: getter(Element.prototype, 'classList'),
+		name: getter(Element.prototype, 'localName'),
+		html: getter(Element.prototype, 'outerHTML'),
+		text: (el) => (el instanceof HTMLElement ? innerText(el) || '' : ''),
+		attr: method(Element.prototype, 'getAttribute'),
+		box: method(Element.prototype, 'getBoundingClientRect'),
+		contains: method(Node.prototype, 'contains'),
+		title: getter(Document.prototype, 'title'),
+	};
+
+	// Source hints the site adds as data-annotate-* attributes (nearest first),
+	// plus page-level context from <script type="application/json" id="annotate-context">.
+	function sourceFor(el) {
+		const chain = [];
+		for (let e = el; e && e !== document.documentElement && chain.length < 40; e = dom.parent(e)) {
+			const hint = {};
+			for (const a of dom.attributes(e)) if (a.name.startsWith('data-annotate-')) hint[a.name.slice(14)] = a.value.slice(0, 500).toWellFormed();
+			if (Object.keys(hint).length) chain.push(hint);
+		}
+		return { chain, page: pageContext() };
+	}
+
+	// What the page says about itself goes into every pin, so it has to be small
+	// enough to store, shallow enough for the server's JSON reader (128 levels)
+	// and free of half surrogate pairs, which that reader refuses.
+	function pageContext() {
+		const raw = document.getElementById('annotate-context')?.textContent || '';
+		if (!raw || raw.length > 20000) return null;
+		let page;
+		try { page = JSON.parse(raw); } catch { return null; }
+		const deep = (v, n) => n > 32 || (v !== null && typeof v === 'object' && Object.values(v).some((x) => deep(x, n + 1)));
+		if (deep(page, 0)) return null;
+		const whole = (v) => {
+			if (typeof v === 'string') return v.toWellFormed();
+			if (Array.isArray(v)) return v.map(whole);
+			if (v !== null && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k.toWellFormed(), whole(x)]));
+			return v;
+		};
+		return whole(page);
+	}
+
+	function stylesFor(el) {
+		const cs = getComputedStyle(el);
+		return Object.fromEntries(STYLE_PROPS.map((p) => [p, cs.getPropertyValue(p)]));
+	}
+
+	// The inspect and screenshot tools ask here about one element; null when the
+	// selector matches nothing. Asked in this world, where the page's scripts
+	// can't swap the functions it uses (a patched querySelector or JSON), and
+	// the answer has a fixed shape and size.
+	globalThis.__annotateInspect = (selector) => {
+		const el = document.querySelector(selector);
+		if (!el) return null;
+		const b = dom.box(el);
+		return {
+			matches: document.querySelectorAll(selector).length,
+			// In document coordinates, as a screenshot's clip takes them.
+			rect: { x: b.left + scrollX, y: b.top + scrollY, width: b.width, height: b.height },
+			html: dom.html(el).slice(0, 3000).toWellFormed(),
+			text: dom.text(el).trim().slice(0, 500).toWellFormed(),
+			styles: stylesFor(el),
+			source: sourceFor(el),
+		};
+	};
+
+	// What the user types into the overlay is the overlay's alone. These are the
+	// window's first listeners (this script runs before any of the page's), in
+	// the capture phase, so they get each key and each change of a text before
+	// anything else does. When it is the overlay's, nothing comes after them:
+	// no shortcut of the page, and no script that logs keys. The overlay's own
+	// handling of keys is in boot(), in keys.
+	let host = null;
+	let keys = null;
+	for (const type of ['keydown', 'keyup', 'keypress', 'beforeinput', 'input', 'compositionstart', 'compositionupdate', 'compositionend', 'paste', 'copy', 'cut']) {
+		addEventListener(type, (e) => {
+			// Made by a script, not by the user: not ours to act on.
+			if (!e.isTrusted) return;
+			const mine = host !== null && e.target === host;
+			if (mine) e.stopImmediatePropagation();
+			keys?.(e, mine);
+		}, true);
+	}
+
 	function boot() {
 		// Read here, not at load: this script runs before the document exists.
 		const html = document.documentElement;
 		const ui = document.createElement('div');
+		host = ui;
 		ui.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
 		const pinsHost = document.createElement('div');
 		pinsHost.style.cssText = 'all:initial;position:absolute;left:0;top:0;width:0;height:0;z-index:2147483646;pointer-events:none;';
@@ -103,7 +210,7 @@
 				box-shadow: 0 8px 24px rgba(0,0,0,.5); }
 			.tip::after { content: ''; position: absolute; right: 15px; top: 100%; border: 6px solid transparent; border-top-color: #272727; }
 			.tip.show { display: block; }
-			.toast { position: fixed; right: 18px; bottom: 66px; z-index: 2; display: none; background: #1d2327; color: #fff;
+			.toast { position: fixed; right: 18px; bottom: 66px; z-index: 2; display: none; max-width: calc(100% - 36px); background: #1d2327; color: #fff;
 				font-size: 12px; padding: 6px 10px; border-radius: 4px; box-shadow: 0 2px 8px rgba(0,0,0,.25); }
 
 			/* Prompt popover */
@@ -234,7 +341,7 @@
 
 		const own = (el) => el === ui || el === pinsHost;
 		const show = (el, r) => Object.assign(el.style, { display: 'block', left: r.x + 'px', top: r.y + 'px', width: r.width + 'px', height: r.height + 'px' });
-		const rectOf = (el) => { const b = el.getBoundingClientRect(); return { x: b.left, y: b.top, width: b.width, height: b.height }; };
+		const rectOf = (el) => { const b = dom.box(el); return { x: b.left, y: b.top, width: b.width, height: b.height }; };
 		const stackAt = (x, y) => document.elementsFromPoint(x, y).filter((el) => !own(el) && el !== html);
 		const elementAt = (x, y) => stackAt(x, y)[0] || document.body;
 		const plural = (n) => `${n} annotation${n === 1 ? '' : 's'}`;
@@ -249,9 +356,10 @@
 		}
 
 		function label(el) {
-			if (el.id) return `${el.localName}#${el.id}`;
-			const cls = [...el.classList].filter((c) => !/^wp-container-|^is-layout-/.test(c)).slice(0, 2);
-			return el.localName + (cls.length ? '.' + cls.join('.') : '');
+			const id = dom.attr(el, 'id');
+			if (id) return dom.name(el) + '#' + id;
+			const cls = [...dom.classes(el)].filter((c) => !/^wp-container-|^is-layout-/.test(c)).slice(0, 2);
+			return dom.name(el) + (cls.length ? '.' + cls.join('.') : '');
 		}
 
 		function setActive(on) {
@@ -280,11 +388,11 @@
 				if (within(range.getBoundingClientRect())) found.push(n.parentElement);
 			}
 			document.body.querySelectorAll('img,svg,video,canvas,iframe,input,button,select,textarea').forEach((el) => {
-				if (within(el.getBoundingClientRect())) found.push(el);
+				if (within(dom.box(el))) found.push(el);
 			});
 			if (found.length) {
 				let common = found[0];
-				while (common !== document.body && !found.every((el) => common.contains(el))) common = common.parentElement;
+				while (common !== document.body && !found.every((el) => dom.contains(common, el))) common = dom.parent(common);
 				return common;
 			}
 			// Nothing fits inside (e.g. part of a paragraph boxed loosely): the deepest
@@ -296,49 +404,34 @@
 				return w > 0 && h > 0 ? (w * h) / area : 0;
 			};
 			let el = elementAt(r.x + r.width / 2, r.y + r.height / 2);
-			while (el && el.parentElement && el !== document.body && coverage(el.getBoundingClientRect()) < 0.7) el = el.parentElement;
+			while (el && dom.parent(el) && el !== document.body && coverage(dom.box(el)) < 0.7) el = dom.parent(el);
 			return el;
 		}
 
 		// The shortest path from the element up that matches it and nothing else,
 		// so the pin, the server's inspect and Claude all find the same element.
 		function selectorFor(target) {
+			// One match, and it is the element that was picked.
+			const alone = (s) => { try { const all = document.querySelectorAll(s); return all.length === 1 && all[0] === target; } catch { return false; } };
 			const parts = [];
-			const unique = (s) => { try { return document.querySelector(s) === target; } catch { return false; } };
-			for (let el = target; el && el.nodeType === 1 && el !== document.body && el !== html; el = el.parentElement) {
-				// getAttribute: el.id can be a form control named "id".
-				const id = el.getAttribute('id');
-				let part = id ? '#' + CSS.escape(id) : el.localName;
-				if (!id) {
-					const cls = [...el.classList].filter((c) => !/^wp-container-|^is-layout-/.test(c)).slice(0, 2);
+			for (let el = target; el && el !== document.body && el !== html; el = dom.parent(el)) {
+				// An id names an element only when the page uses it once (a template
+				// loop repeats ids). getAttribute: el.id can be a form control named "id".
+				const id = dom.attr(el, 'id');
+				let part = id && document.querySelectorAll('#' + CSS.escape(id)).length === 1 ? '#' + CSS.escape(id) : '';
+				if (!part) {
+					part = CSS.escape(dom.name(el));
+					const cls = [...dom.classes(el)].filter((c) => !/^wp-container-|^is-layout-/.test(c)).slice(0, 2);
 					if (cls.length) part += '.' + cls.map((c) => CSS.escape(c)).join('.');
-					const same = el.parentElement ? [...el.parentElement.children].filter((s) => s.localName === el.localName) : [];
-					if (same.length > 1) part += `:nth-of-type(${same.indexOf(el) + 1})`;
+					const parent = dom.parent(el);
+					const same = parent ? [...dom.children(parent)].filter((s) => dom.name(s) === dom.name(el)) : [];
+					if (same.length > 1) part += ':nth-of-type(' + (same.indexOf(el) + 1) + ')';
 				}
 				parts.unshift(part);
-				if (unique(parts.join(' > '))) return parts.join(' > ');
+				if (alone(parts.join(' > '))) return parts.join(' > ');
 			}
-			const full = 'body > ' + parts.join(' > ');
-			return parts.length && unique(full) ? full : parts.join(' > ') || 'body';
-		}
-
-		// Source hints the site adds as data-annotate-* attributes (nearest first),
-		// plus page-level context from <script type="application/json" id="annotate-context">.
-		function sourceFor(el) {
-			const chain = [];
-			for (let e = el; e && e !== html; e = e.parentElement) {
-				const hint = {};
-				for (const a of e.attributes) if (a.name.startsWith('data-annotate-')) hint[a.name.slice(14)] = a.value;
-				if (Object.keys(hint).length) chain.push(hint);
-			}
-			let page = null;
-			try { page = JSON.parse(document.getElementById('annotate-context')?.textContent || 'null'); } catch { /* none */ }
-			return { chain, page };
-		}
-
-		function stylesFor(el) {
-			const cs = getComputedStyle(el);
-			return Object.fromEntries(STYLE_PROPS.map((p) => [p, cs.getPropertyValue(p)]));
+			// Every step down from <body>, each with its place among its siblings.
+			return ['body', ...parts].join(' > ');
 		}
 
 		// ── Selecting and prompting ─────────────────────────────────────────
@@ -360,8 +453,8 @@
 		// Alt+arrows: move the pick to the parent, first child or a sibling.
 		function adjust(key) {
 			const el = sel.el;
-			const next = { ArrowUp: el.parentElement, ArrowDown: el.firstElementChild,
-				ArrowLeft: el.previousElementSibling, ArrowRight: el.nextElementSibling }[key];
+			const next = { ArrowUp: dom.parent(el), ArrowDown: dom.first(el),
+				ArrowLeft: dom.before(el), ArrowRight: dom.after(el) }[key];
 			if (!next || next === html || own(next)) return;
 			sel.el = next;
 			target.textContent = label(next);
@@ -412,6 +505,10 @@
 			updateBusy();
 		}
 
+		// What was sent and is not confirmed yet. It goes back into the prompt box
+		// when the server could not keep it, or does not answer.
+		let unconfirmed = null;
+
 		function sendPrompt() {
 			const prompt = text.value.trim();
 			if (!prompt || !sel) return;
@@ -420,29 +517,39 @@
 			const ref = 'r' + Date.now();
 			const payload = {
 				ref, prompt, mode, rect,
-				url: location.href, title: document.title,
+				url: location.href, title: dom.title(document).slice(0, 300).toWellFormed(),
 				scroll_x: scrollX, scroll_y: scrollY,
 				viewport_width: innerWidth, viewport_height: innerHeight, device_pixel_ratio: devicePixelRatio,
 				selector: selectorFor(el),
 				// toWellFormed: a cut through an emoji would leave half a surrogate pair,
 				// which the server can't parse, and the annotation would be lost.
-				html: el.outerHTML.slice(0, 3000).toWellFormed(),
-				text: (el.innerText || '').trim().slice(0, 500).toWellFormed(),
+				html: dom.html(el).slice(0, 3000).toWellFormed(),
+				text: dom.text(el).trim().slice(0, 500).toWellFormed(),
 				source: sourceFor(el),
 				styles: stylesFor(el),
 			};
+			unconfirmed = { ref, prompt, sel: { el, mode, rect } };
 			// Busy until the server has it (ack), so a reload can't land mid-capture.
-			sending = setTimeout(sent, 4000); // in case no ack comes
+			sending = setTimeout(() => back('annotate did not answer. Your prompt is back: send it again.'), 4000);
 			cancel();
 			// Hide the whole overlay so the screenshot shows the page as the user saw it.
 			ui.style.display = pinsHost.style.display = 'none';
 			requestAnimationFrame(() => requestAnimationFrame(() => send(payload)));
 		}
 
-		function sent() {
+		// The overlay comes back after a send. With a reason, the annotation was
+		// not kept (the server said so, or said nothing): the prompt is put back
+		// in its box as the user typed it.
+		function back(why) {
 			clearTimeout(sending);
 			sending = null;
 			ui.style.display = pinsHost.style.display = '';
+			if (why && unconfirmed && !sel) {
+				const { el, rect, mode } = unconfirmed.sel;
+				openPrompt(el, rect, mode);
+				text.value = unconfirmed.prompt;
+				say(why, 8000);
+			}
 			updateBusy();
 		}
 
@@ -468,7 +575,7 @@
 				if (p.mode === 'element') {
 					try {
 						const el = document.querySelector(p.selector);
-						const b = el?.getBoundingClientRect();
+						const b = el && dom.box(el);
 						// A hidden element (closed menu, other tab) has no box: keep the stored spot.
 						if (b && (b.width || b.height)) r = { x: b.left + scrollX, y: b.top + scrollY, width: b.width, height: b.height };
 					} catch { /* invalid selector: keep the stored position */ }
@@ -598,8 +705,6 @@
 		$('.reply .send').addEventListener('click', sendReply);
 		$('.review .ok').addEventListener('click', () => panelId && send({ type: 'approve', id: panelId }));
 		$('.review .undo').addEventListener('click', () => panelId && send({ type: 'undo', id: panelId }));
-		replyText.addEventListener('input', updateBusy);
-		replyText.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) sendReply(); });
 
 		// ── Dock: annotate, pins that need you, live reload, trash ──────────
 		function updateTrash() {
@@ -660,47 +765,66 @@
 		});
 		$('.pop .cancel').addEventListener('click', cancel);
 		$('.pop .send').addEventListener('click', sendPrompt);
-		text.addEventListener('keydown', (e) => {
-			if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) sendPrompt();
-			// preventDefault: inside a page's modal dialog, Escape would also close the dialog.
-			else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
-			else if (e.altKey && e.key.startsWith('Arrow')) { e.preventDefault(); adjust(e.key); }
-		});
-		addEventListener('keydown', (e) => {
-			// e.code: on macOS Option+A types "å", so e.key is never "a" there.
-			if (e.altKey && e.code === 'KeyA') { e.preventDefault(); setActive(!active); }
+		// Keys and typed text reach the overlay here and nowhere else: see the
+		// listeners at the top of this file. `mine`: typed in the overlay.
+		keys = (e, mine) => {
+			const at = mine ? root.activeElement : null;
+			if (e.type === 'input' && at === replyText) updateBusy();
+			if (e.type !== 'keydown') return;
+			// e.code: on macOS Option+A types "å", so e.key is never "a" there. In the
+			// prompt or the reply box that "å" is a letter, and not the shortcut.
+			const letter = (at === text || at === replyText) && e.key.toLowerCase() !== 'a';
+			if (e.altKey && e.code === 'KeyA' && !letter) { e.preventDefault(); setActive(!active); }
 			if (e.key === 'Escape' && !sel && (panelId || active)) {
 				// Ours: don't let it close a page dialog too.
 				e.preventDefault();
 				if (panelId) closePanel(); else setActive(false);
 			}
-		}, true);
-		// Keys, focus and clicks inside the overlay are its own: the page's
-		// shortcuts, focus traps and click-outside handlers must not see them.
-		// (Our Alt+A and Escape listener above runs in the capture phase, first.)
-		for (const type of ['keydown', 'keyup', 'keypress', 'focusin', 'focusout', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick']) {
+			const sends = e.key === 'Enter' && (e.ctrlKey || e.metaKey);
+			if (at === text) {
+				if (sends) sendPrompt();
+				// preventDefault: inside a page's modal dialog, Escape would also close the dialog.
+				else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
+				else if (e.altKey && e.key.startsWith('Arrow')) { e.preventDefault(); adjust(e.key); }
+			}
+			if (at === replyText && sends) sendReply();
+		};
+		// Focus and clicks inside the overlay are its own: the page's handlers on
+		// the way back up (click-outside, focus tracking) must not see them.
+		for (const type of ['focusin', 'focusout', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick']) {
 			root.addEventListener(type, (e) => e.stopPropagation());
 			pins.addEventListener(type, (e) => e.stopPropagation());
 		}
 
 		// ── Messages from the server ────────────────────────────────────────
 		let toastTimer;
+		function say(message, ms = 2500) {
+			toast.textContent = message;
+			toast.style.display = 'block';
+			clearTimeout(toastTimer);
+			toastTimer = setTimeout(() => { toast.style.display = 'none'; }, ms);
+		}
 		receive = (name, value) => {
 			if (name === 'pins') renderPins();
 			if (name === 'live') { liveOn = value === true; updateLive(); }
-			if (name === 'ack') sent();
+			if (name === 'ack' && unconfirmed?.ref === value) {
+				// Late, after the prompt came back and was left as it was: the pin is there.
+				if (!sending && sel && text.value.trim() === unconfirmed.prompt) cancel();
+				unconfirmed = null;
+				back();
+			}
+			// The server could not read or keep what the overlay sent.
+			if (name === 'failed' && value?.text) {
+				if (sending) back(value.text); else say(value.text, 8000);
+				unconfirmed = null;
+			}
 			// Claude's screenshots: keep pins and buttons out of the picture.
 			if (name === 'hidden') ui.style.visibility = pinsHost.style.visibility = value ? 'hidden' : '';
 			if (name === 'image' && value?.id && typeof value.src === 'string' && value.src.startsWith('data:image/')) {
 				images.set(value.id, value.src);
 				if (value.id === panelId) renderPanel();
 			}
-			if (name === 'toast' && value?.text) {
-				toast.textContent = value.text;
-				toast.style.display = 'block';
-				clearTimeout(toastTimer);
-				toastTimer = setTimeout(() => { toast.style.display = 'none'; }, 2500);
-			}
+			if (name === 'toast' && value?.text) say(value.text);
 			// Claude points at an element ("this one?").
 			if (name === 'highlight' && value?.selector) {
 				let el = null;

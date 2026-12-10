@@ -56,10 +56,9 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      # Both files are embedded with include_str!; a syntax error would only
+      # The file is embedded with include_str!; a syntax error would only
       # show up in the browser.
       - run: node --check src/overlay.js
-      - run: node --check src/inspect.js
 
   clippy:
     name: Clippy (${{ matrix.os }})

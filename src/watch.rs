@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 
 /// Folders that change by themselves (VCS, caches, uploads, compiled views,
 /// our own annotations) or hold dependencies: never a reason to reload.
+/// A name counts wherever it is in the path, with one exception, see `relevant`.
 const IGNORED_DIRS: &[&str] = &[
     ".git",
     ".annotate",
@@ -22,7 +23,6 @@ const IGNORED_DIRS: &[&str] = &[
     "uploads",
     "cache",
     "storage",
-    "bootstrap",
 ];
 
 /// Files a browser shows the effect of. Blade views end in .php.
@@ -33,10 +33,14 @@ const WATCHED_EXTENSIONS: &[&str] = &[
 /// Whether a change to `path` (inside `root`) should update the page.
 pub fn relevant(root: &Path, path: &Path) -> bool {
     let rel = path.strip_prefix(root).unwrap_or(path);
-    let in_ignored_dir = rel.components().any(|c| {
-        c.as_os_str()
-            .to_str()
-            .is_some_and(|name| IGNORED_DIRS.contains(&name))
+    let names: Vec<&str> = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    let in_ignored_dir = names.iter().enumerate().any(|(i, name)| {
+        // Not every vendor folder holds dependencies: under resources/ Laravel
+        // keeps the project's own versions of package views and translations.
+        IGNORED_DIRS.contains(name) && !(*name == "vendor" && names[..i].contains(&"resources"))
     });
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     !in_ignored_dir && WATCHED_EXTENSIONS.contains(&ext)
@@ -131,6 +135,26 @@ mod tests {
         assert!(!relevant(
             root,
             Path::new("/site/public/wp-content/debug.log")
+        ));
+    }
+
+    #[test]
+    fn a_folder_name_alone_does_not_hide_code() {
+        let root = Path::new("/site");
+        // Laravel: a project's own versions of package views, and its setup file.
+        assert!(relevant(
+            root,
+            Path::new("/site/resources/views/vendor/mail/html/button.blade.php")
+        ));
+        assert!(relevant(root, Path::new("/site/bootstrap/app.php")));
+        // Still dependencies and caches.
+        assert!(!relevant(
+            root,
+            Path::new("/site/bootstrap/cache/packages.php")
+        ));
+        assert!(!relevant(
+            root,
+            Path::new("/site/public/wp-content/plugins/shop/vendor/autoload.php")
         ));
     }
 
