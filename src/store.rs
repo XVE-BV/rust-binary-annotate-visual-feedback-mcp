@@ -309,6 +309,18 @@ pub fn beat(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(path.parent().unwrap_or(dir))?;
     fs::write(path, now_millis().to_string())?;
     BEATS.fetch_add(1, Ordering::Relaxed);
+    // Look at the other servers' heartbeats on each beat: one that stopped is
+    // then known to have stopped STALE_BEATS beats later, however long it
+    // takes until a tool call asks about it.
+    let others = fs::read_dir(dir.join("agents"))
+        .into_iter()
+        .flatten()
+        .flatten();
+    for process in others.filter_map(|e| e.file_name().to_str()?.parse().ok()) {
+        if process != std::process::id() {
+            alive(dir, process);
+        }
+    }
     Ok(())
 }
 

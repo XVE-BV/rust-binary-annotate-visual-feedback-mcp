@@ -36,6 +36,7 @@ use chromiumoxide::{
             AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat, EventLoadEventFired,
             EventNavigatedWithinDocument, Viewport,
         },
+        target::{CloseTargetParams, GetTargetsParams},
     },
     cdp::js_protocol::runtime::{
         AddBindingParams, EvaluateParams, EventBindingCalled, EventExecutionContextCreated,
@@ -85,6 +86,9 @@ struct Session {
     generation: u64,
     /// Dropping it stops live reload.
     _watcher: Option<notify::RecommendedWatcher>,
+    /// Held for as long as this session has the window, so that no other
+    /// session takes it over meanwhile (see `own_window`).
+    _window: std::fs::File,
 }
 
 #[derive(Clone)]
@@ -117,6 +121,8 @@ struct Annotate {
     /// Whether this session has read the guide. Until then every tool but
     /// `guide` refuses, so no agent works pins without knowing the loop.
     guided: Arc<AtomicBool>,
+    /// Why live reload can't be on: the file watcher did not start.
+    unwatched: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -283,11 +289,11 @@ fn browser_candidates() -> Vec<PathBuf> {
         .iter()
         .filter_map(|var| std::env::var_os(var).map(PathBuf::from))
         .collect();
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    for base in &bases {
-        candidates.push(base.join(r"Google\Chrome\Application\chrome.exe"));
-        candidates.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
-    }
+    // One browser in every folder before the next browser: Chrome installed
+    // for one user only still comes before Edge.
+    let windows = |path: &str| -> Vec<PathBuf> { bases.iter().map(|b| b.join(path)).collect() };
+    let mut candidates = windows(r"Google\Chrome\Application\chrome.exe");
+    candidates.extend(windows(r"Microsoft\Edge\Application\msedge.exe"));
     candidates.extend(
         [
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -299,10 +305,10 @@ fn browser_candidates() -> Vec<PathBuf> {
         .map(PathBuf::from),
     );
     // For people who have neither Chrome nor Edge.
-    for base in &bases {
-        candidates.push(base.join(r"Chromium\Application\chrome.exe"));
-        candidates.push(base.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"));
-    }
+    candidates.extend(windows(r"Chromium\Application\chrome.exe"));
+    candidates.extend(windows(
+        r"BraveSoftware\Brave-Browser\Application\brave.exe",
+    ));
     candidates.extend(
         [
             "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -352,23 +358,27 @@ fn install_hint() -> &'static str {
     }
 }
 
-/// Executables annotate doesn't launch as the default browser, by the start
-/// of their name: Firefox and its forks, Safari, GNOME Web, and flatpak,
-/// which starts a sandboxed browser and takes no browser flags. Launching
-/// one of them would open a window annotate can neither drive nor close.
-/// And two that are Chromium: Arc opens the user's own profile whatever
-/// --user-data-dir says, and Dia shows only its sign-in on a new profile,
-/// with no page to look at or to screenshot.
-const NOT_DRIVABLE: [&str; 9] = [
-    "firefox",
-    "safari",
-    "librewolf",
-    "waterfox",
-    "zen",
-    "epiphany",
-    "flatpak",
-    "arc",
-    "dia",
+/// The browsers annotate launches when one of them is the system's default
+/// browser, by the start of the executable's name: other builds of Chrome,
+/// Chromium, Edge and Brave (a beta, a snap, an unusual folder), Vivaldi and
+/// Opera. A list of what drives like Chrome, not of what doesn't: launching a
+/// browser that turns out not to be Chromium (Firefox, Safari, Orion, GNOME
+/// Web, a flatpak wrapper) opens a window annotate can neither drive nor
+/// close. Two that are Chromium are left out: Arc opens the user's own
+/// profile whatever --user-data-dir says, and Dia shows only its sign-in on
+/// a new profile, with no page to look at or to screenshot. Any browser can
+/// still be named in ANNOTATE_BROWSER.
+const DRIVABLE: [&str; 10] = [
+    "chrome",
+    "google chrome",
+    "google-chrome",
+    "chromium",
+    "msedge",
+    "microsoft edge",
+    "microsoft-edge",
+    "brave",
+    "vivaldi",
+    "opera",
 ];
 
 fn can_be_driven(exe: &std::path::Path) -> bool {
@@ -377,7 +387,7 @@ fn can_be_driven(exe: &std::path::Path) -> bool {
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase();
-    !NOT_DRIVABLE.iter().any(|other| name.starts_with(other))
+    DRIVABLE.iter().any(|known| name.starts_with(known))
 }
 
 /// The browser to launch, and whether it is one annotate isn't tested with.
@@ -408,7 +418,7 @@ fn pick_browser(
         return Ok((exe, Some(Untested::Default)));
     }
     Err(format!(
-        "No browser found that annotate can drive: it looks for Chrome, Edge, Chromium and Brave, then tries the system's default browser unless that is Firefox, Safari, Arc or Dia. Tell the user and let them choose: install one ({}), or set the ANNOTATE_BROWSER environment variable to the executable of another Chromium-based browser they have and restart Claude Code (other browsers are untested and may not open a window of their own). Then call open_page again.",
+        "No browser found that annotate can drive: it looks for Chrome, Edge, Chromium and Brave, then uses the system's default browser when that is another build of one of them, Vivaldi or Opera. Tell the user and let them choose: install one ({}), or set the ANNOTATE_BROWSER environment variable to the executable of another Chromium-based browser they have and restart Claude Code (other browsers are untested and may not open a window of their own). Then call open_page again.",
         install_hint()
     ))
 }
@@ -422,6 +432,14 @@ fn browser_executable() -> Result<(PathBuf, Option<Untested>), String> {
         candidates,
         default_browser,
     )
+}
+
+/// `browser_executable`, off the threads that serve tool calls: looking up
+/// the default browser can run a command.
+async fn find_browser() -> Result<(PathBuf, Option<Untested>), String> {
+    tokio::task::spawn_blocking(browser_executable)
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
 }
 
 /// The browser the system opens https links with. On Windows the user's
@@ -453,17 +471,40 @@ fn command_executable(command: &str) -> Option<PathBuf> {
     Some(PathBuf::from(exe))
 }
 
+/// What a lookup command prints, if it answers within three seconds: a tool
+/// call must not hang on one that doesn't (no desktop session, a question
+/// for permission). The answers are a line long, so the pipe never fills.
+#[cfg(unix)]
+fn answer(command: &mut std::process::Command) -> Option<String> {
+    use std::{io::Read, process::Stdio, time::Instant};
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let until = Instant::now() + Duration::from_secs(3);
+    while child.try_wait().ok()?.is_none() {
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut printed = String::new();
+    child.stdout.take()?.read_to_string(&mut printed).ok()?;
+    Some(printed)
+}
+
 /// The browser the system opens https links with. On macOS LaunchServices
 /// knows the app, and the app's bundle names its executable; JavaScript for
 /// Automation reaches both.
 #[cfg(target_os = "macos")]
 fn default_browser() -> Option<PathBuf> {
     const SCRIPT: &str = r#"ObjC.import("AppKit"); $.NSBundle.bundleWithURL($.NSWorkspace.sharedWorkspace.URLForApplicationToOpenURL($.NSURL.URLWithString("https://example.com"))).executablePath.js"#;
-    let found = std::process::Command::new("osascript")
-        .args(["-l", "JavaScript", "-e", SCRIPT])
-        .output()
-        .ok()?;
-    let path = String::from_utf8(found.stdout).ok()?;
+    let path =
+        answer(std::process::Command::new("osascript").args(["-l", "JavaScript", "-e", SCRIPT]))?;
     Some(PathBuf::from(path.trim())).filter(|exe| exe.is_absolute())
 }
 
@@ -472,11 +513,8 @@ fn default_browser() -> Option<PathBuf> {
 /// program.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn default_browser() -> Option<PathBuf> {
-    let asked = std::process::Command::new("xdg-settings")
-        .args(["get", "default-web-browser"])
-        .output()
-        .ok()?;
-    let entry = String::from_utf8(asked.stdout).ok()?;
+    let entry =
+        answer(std::process::Command::new("xdg-settings").args(["get", "default-web-browser"]))?;
     let shared =
         std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
     let file = dirs::data_dir()
@@ -548,6 +586,31 @@ async fn gone(address: &str, secs: u64) -> bool {
     false
 }
 
+/// The lock a session holds while it has the annotate window. The profile is
+/// shared by every project, so a second session finds the first one's browser
+/// on it. Without the lock it would take that window over as if its server
+/// had been killed, and close it when it ends. The system releases the lock
+/// when the process exits, however that happens.
+fn own_window(profile: &std::path::Path) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(profile).map_err(|e| e.to_string())?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(profile.join("annotate-window.lock"))
+        .map_err(|e| e.to_string())?;
+    match lock.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => Err("The annotate window is open in another Claude Code session, and one session has it at a time (the browser profile is shared by every project). Work the pins from that session, or close it and call open_page again.".into()),
+        // A file system without locks: the window is used unguarded, as before.
+        Err(std::fs::TryLockError::Error(e)) => {
+            eprintln!("annotate: no lock on the browser profile: {e}");
+            Ok(lock)
+        }
+        Ok(()) => Ok(lock),
+    }
+}
+
 impl Annotate {
     fn new() -> anyhow::Result<Self> {
         let root = std::env::current_dir()?;
@@ -590,6 +653,7 @@ impl Annotate {
             agent: format!("agent-{process}"),
             given: Arc::default(),
             guided: Arc::default(),
+            unwatched: Arc::default(),
         }
     }
 
@@ -1023,7 +1087,7 @@ impl Annotate {
             store::claim_of(&self.store, id).map_or_else(|| "another agent".into(), |c| c.agent);
         Err(ErrorData::invalid_request(
             format!(
-                "{id} belongs to {who}, in another session that is still running. Leave it to that agent; link_annotations can record how it relates to yours."
+                "{id} belongs to {who}, in another session that was running a moment ago. Leave it to that agent; link_annotations can record how it relates to yours. If that session has just stopped (a /mcp reconnect does that), its pins can be taken over within half a minute: wait_for_annotation then hands this one to you."
             ),
             None,
         ))
@@ -1053,16 +1117,28 @@ impl Annotate {
         let mut guard = self.session.lock().await;
         if let Some(s) = guard.as_ref() {
             // A window the user closed (or a browser that died) is noticed here,
-            // so open_page launches a new one instead of failing on a dead connection.
-            let alive = tokio::time::timeout(Duration::from_secs(3), s.page.evaluate("1")).await;
-            if alive.is_ok_and(|r| r.is_ok()) {
+            // so open_page launches a new one instead of failing on a dead
+            // connection. The browser is asked for its tabs, not the page for an
+            // answer: a page that shows a dialog or stands on a breakpoint says
+            // nothing, and that is no reason to close the window on the user.
+            let tabs = s.browser.execute(GetTargetsParams::default());
+            let open = tokio::time::timeout(Duration::from_secs(3), tabs)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|tabs| {
+                    let mut tabs = tabs.result.target_infos.iter();
+                    tabs.any(|tab| &tab.target_id == s.page.target_id())
+                });
+            if open {
                 return Ok(s.page.clone());
             }
-            if let Some(mut dead) = guard.take() {
-                let _ = tokio::time::timeout(Duration::from_secs(3), dead.browser.close()).await;
+            if let Some(dead) = guard.take() {
+                Self::close(dead).await;
             }
         }
-        let (exe, untested) = browser_executable().map_err(internal)?;
+        let window = own_window(&self.profile).map_err(internal)?;
+        let (exe, untested) = find_browser().await.map_err(internal)?;
         let config = BrowserConfig::builder()
             .chrome_executable(&exe)
             .with_head()
@@ -1120,12 +1196,19 @@ impl Annotate {
             }
         });
 
+        let page = browser.new_page("about:blank").await.map_err(internal)?;
         // Tabs that were already there: the first tab of a new window, or the
         // tabs of a taken-over window, whose overlay talks to a dead server.
-        let stale_tabs = browser.pages().await.unwrap_or_default();
-        let page = browser.new_page("about:blank").await.map_err(internal)?;
-        for tab in stale_tabs {
-            let _ = tab.close().await;
+        // The browser is asked which: chromiumoxide itself learns of the tabs
+        // it didn't open only some time after it connects.
+        if let Ok(tabs) = browser.execute(GetTargetsParams::default()).await {
+            for tab in &tabs.result.target_infos {
+                if tab.r#type == "page" && &tab.target_id != page.target_id() {
+                    let _ = browser
+                        .execute(CloseTargetParams::new(tab.target_id.clone()))
+                        .await;
+                }
+            }
         }
         // Follow the overlay's world in the top frame: a new one per document.
         *self.overlay.lock().await = None;
@@ -1256,12 +1339,15 @@ impl Annotate {
                         this.on_files_changed(&p, changed).await;
                     }
                 });
+                *self.unwatched.lock().unwrap() = None;
                 Some(watcher)
             }
             Err(e) => {
                 eprintln!("annotate: live reload unavailable: {e}");
-                // Say so in status and in the ⟳ button instead of claiming it's on.
+                // Say so in status and in the ⟳ button instead of claiming it's
+                // on, and when someone turns it on.
                 self.live.store(false, Ordering::Relaxed);
+                *self.unwatched.lock().unwrap() = Some(e.to_string());
                 None
             }
         };
@@ -1271,6 +1357,7 @@ impl Annotate {
             page: page.clone(),
             generation,
             _watcher: watcher,
+            _window: window,
         });
         Ok(page)
     }
@@ -1333,10 +1420,28 @@ impl Annotate {
 
     /// On a clean exit (Claude Code closed the session): close the window too.
     async fn close_browser(&self) {
-        if let Some(mut s) = self.session.lock().await.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(3), s.browser.close()).await;
-            let _ = tokio::time::timeout(Duration::from_secs(3), s.browser.wait()).await;
+        if let Some(session) = self.session.lock().await.take() {
+            Self::close(session).await;
         }
+    }
+
+    /// Closes a session's browser and waits for its process to end, so the
+    /// profile is free for the next one.
+    async fn close(mut session: Session) {
+        let _ = tokio::time::timeout(Duration::from_secs(3), session.browser.close()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), session.browser.wait()).await;
+    }
+
+    /// Turns live reload on or off. It can't be on without the file watcher:
+    /// the error says why that did not start.
+    fn set_live(&self, on: bool) -> Result<(), String> {
+        if on && let Some(why) = self.unwatched.lock().unwrap().as_ref() {
+            return Err(format!(
+                "Live reload is unavailable: the file watcher did not start ({why})."
+            ));
+        }
+        self.live.store(on, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Waits while the user is typing a prompt or reply, or the overlay is
@@ -1432,8 +1537,9 @@ impl Annotate {
                 }
             }
             Some("live") => {
-                self.live
-                    .store(msg["on"].as_bool().unwrap_or(true), Ordering::Relaxed);
+                if let Err(why) = self.set_live(msg["on"].as_bool().unwrap_or(true)) {
+                    self.toast(page, &why).await;
+                }
                 self.push_state(page).await;
             }
             Some("reply") | Some("undo") => {
@@ -1881,7 +1987,12 @@ impl Annotate {
         Parameters(args): Parameters<LiveArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         if let Some(on) = args.on {
-            self.live.store(on, Ordering::Relaxed);
+            self.set_live(on).map_err(|why| {
+                ErrorData::invalid_request(
+                    format!("{why} Call reload_page after a change instead."),
+                    None,
+                )
+            })?;
             self.push_current().await;
         }
         let on = self.live.load(Ordering::Relaxed);
@@ -1995,12 +2106,23 @@ impl Annotate {
         Parameters(args): Parameters<HighlightArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let page = self.current().await?;
-        page.evaluate(format!(
-            "document.querySelector({})?.scrollIntoView({{block: 'center'}})",
-            serde_json::to_string(&args.selector).map_err(internal)?
-        ))
-        .await
-        .map_err(internal)?;
+        // Scrolled without the page's smooth scrolling: the outline is placed
+        // right after, where the element then is.
+        let found = page
+            .evaluate(format!(
+                "(() => {{ const el = document.querySelector({}); el?.scrollIntoView({{block: 'center', behavior: 'instant'}}); return !!el; }})()",
+                serde_json::to_string(&args.selector).map_err(internal)?
+            ))
+            .await
+            .map_err(internal)?
+            .into_value::<bool>()
+            .map_err(internal)?;
+        if !found {
+            return Err(ErrorData::invalid_params(
+                format!("no element matches {}", args.selector),
+                None,
+            ));
+        }
         let value =
             json!({ "selector": args.selector, "message": args.message, "at": now_millis() });
         self.signal(&page, "highlight", value).await?;
@@ -2067,7 +2189,7 @@ impl Annotate {
         Ok(text(
             serde_json::to_string_pretty(&json!({
                 "storage": self.store, "watching": self.root, "browser_profile": self.profile,
-                "browser": browser_executable().ok().map(|(exe, _)| exe),
+                "browser": find_browser().await.ok().map(|(exe, _)| exe),
                 "window_open": page.is_some(), "page": page, "live_reload": self.live.load(Ordering::Relaxed),
                 "agent": self.agent, "claims": claims,
                 "annotations": { "open": count("open"), "doing": count("doing"), "waiting": count("waiting"), "done": count("done"), "approved": count("approved") },
@@ -2209,7 +2331,7 @@ async fn main() -> anyhow::Result<()> {
     // Tells other sessions this one is alive, so its claims stay its own.
     store::prune_leftovers(&store_dir);
     let beat_dir = store_dir.clone();
-    tokio::spawn(async move {
+    let beats = tokio::spawn(async move {
         loop {
             if let Err(e) = store::beat(&beat_dir) {
                 eprintln!("annotate: heartbeat failed: {e}");
@@ -2219,6 +2341,9 @@ async fn main() -> anyhow::Result<()> {
     });
     let service = annotate.serve(stdio()).await?;
     service.waiting().await?;
+    // Stopped before its file is removed: a beat in between would put it back.
+    beats.abort();
+    let _ = beats.await;
     store::stop_beating(&store_dir);
     handle.close_browser().await;
     Ok(())
@@ -2229,14 +2354,42 @@ async fn main() -> anyhow::Result<()> {
 /// With the agent's name when it waits under one.
 fn ping_command(store: &std::path::Path, process: u32, agent: Option<&str>) -> String {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("annotate"));
-    let agent = agent
-        .map(|a| format!(" --agent \"{a}\""))
-        .unwrap_or_default();
-    format!(
-        "\"{}\" wait --dir \"{}\" --owner {process}{agent}",
-        exe.display(),
-        store.display()
-    )
+    let mut words = vec![
+        shell_path(&exe),
+        "wait".into(),
+        "--dir".into(),
+        shell_path(store),
+        "--owner".into(),
+        process.to_string(),
+    ];
+    if let Some(agent) = agent {
+        words.extend(["--agent".into(), shell_word(agent)]);
+    }
+    words.join(" ")
+}
+
+/// A path as one word of a command line. With forward slashes on Windows: Git
+/// Bash reads a backslash as an escape, and Windows takes either.
+fn shell_path(path: &std::path::Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        shell_word(&path.replace('\\', "/"))
+    } else {
+        shell_word(&path)
+    }
+}
+
+/// One word of a command line, for the shells Claude Code runs commands in.
+/// Left bare when every character is plain, so that the line also runs in
+/// PowerShell, which reads a quoted program as a string; otherwise in single
+/// quotes, where a POSIX shell expands nothing.
+fn shell_word(word: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "_-./:".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
 }
 
 /// What an open annotation is, and the user's words for it.
@@ -2248,9 +2401,43 @@ fn describe(a: &Annotation) -> (&'static str, &str) {
     }
 }
 
+/// What the ping has to report, if anything: a pin that is open for this
+/// session (the rules are those of `wait_cli`), or one that a stopped
+/// session left unfinished, which nothing else would say.
+fn news(dir: &std::path::Path, owner: Option<u32>, agent: Option<&str>) -> Option<[String; 2]> {
+    let session_default = owner.map(|pid| format!("agent-{pid}")).unwrap_or_default();
+    let all = model::load_all(dir);
+    // Process 0 has no claims: without --owner every claim is someone else's.
+    let whose = |a: &Annotation| store::owner(dir, &a.id, owner.unwrap_or(0));
+    let open = all.iter().find(|a| {
+        a.status == "open"
+            && (owner.is_none() || !matches!(whose(a), Owner::Other(_)))
+            && !a.held_for_other(agent, &session_default, now_millis())
+    });
+    if let Some(a) = open {
+        let (what, said) = describe(a);
+        return Some([
+            format!("annotate: {what} {}: {said}", a.id),
+            "Call the annotate tool wait_for_annotation to pick it up.".into(),
+        ]);
+    }
+    // "doing" with a stale claim: its agent's session stopped halfway.
+    let left = all
+        .iter()
+        .find(|a| a.status == "doing" && matches!(whose(a), Owner::Stale(_)))?;
+    Some([
+        format!(
+            "annotate: {} was left unfinished by a session that stopped: {}",
+            left.id, left.prompt
+        ),
+        "Call the annotate tool wait_for_annotation to take it over.".into(),
+    ])
+}
+
 /// `annotate wait [--dir <.annotate folder>] [--owner <server pid>] [--agent <name>] [--timeout <seconds>]`:
 /// blocks until an annotation is open (new, or the user replied or pressed
-/// Undo), prints one line about it and exits 0. With --owner, pins another
+/// Undo) or was left unfinished by a session that stopped, prints one line
+/// about it and exits 0. With --owner, pins another
 /// running session has don't count; with --agent, neither do replies held for
 /// another named agent of the session (the rule wait_for_annotation applies),
 /// so the ping doesn't fire for a pin its agent would skip.
@@ -2277,20 +2464,10 @@ async fn wait_cli(args: &[String]) -> anyhow::Result<()> {
             None => std::env::current_dir()?.join(".annotate"),
         },
     };
-    let session_default = owner.map(|pid| format!("agent-{pid}")).unwrap_or_default();
-    let for_us = |a: &Annotation| {
-        owner.is_none_or(|pid| !matches!(store::owner(&dir, &a.id, pid), Owner::Other(_)))
-            && !a.held_for_other(agent.as_deref(), &session_default, now_millis())
-    };
     let deadline = timeout.map(|t| tokio::time::Instant::now() + Duration::from_secs(t));
     loop {
-        if let Some(a) = model::load_all(&dir)
-            .into_iter()
-            .find(|a| a.status == "open" && for_us(a))
-        {
-            let (what, said) = describe(&a);
-            println!("annotate: {what} {}: {said}", a.id);
-            println!("Call the annotate tool wait_for_annotation to pick it up.");
+        if let Some(lines) = news(&dir, owner, agent.as_deref()) {
+            lines.iter().for_each(|line| println!("{line}"));
             return Ok(());
         }
         // The server's heartbeat is gone or stood still: its tools are gone
@@ -2444,7 +2621,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (vivaldi, chrome, gone) = (dir.join("vivaldi"), dir.join("chrome"), dir.join("gone"));
-        let others = ["firefox", "Safari", "Arc", "Dia"].map(|name| dir.join(name));
+        // Orion is not Chromium, and no list of the browsers that aren't has it.
+        let others = ["firefox", "Safari", "Arc", "Dia", "Orion"].map(|name| dir.join(name));
         for exe in [&vivaldi, &chrome].into_iter().chain(&others) {
             std::fs::write(exe, "").unwrap();
         }
@@ -2518,11 +2696,27 @@ mod tests {
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        let at = |app: &str| paths.iter().position(|p| p.contains(app));
+        let at = |app: &str| {
+            let found = paths.iter().position(|p| p.contains(app));
+            found.unwrap_or_else(|| panic!("{app} is looked for"))
+        };
         let (chrome, edge) = (at("Google Chrome.app"), at("Microsoft Edge.app"));
         let (chromium, brave) = (at("Chromium.app"), at("Brave Browser.app"));
-        assert!(chromium.is_some() && brave.is_some());
         assert!(chrome < chromium && edge < chromium && chrome < brave && edge < brave);
+    }
+
+    /// Per-user Chrome (LOCALAPPDATA) is still Chrome: Edge comes after it,
+    /// wherever Edge is installed.
+    #[cfg(windows)]
+    #[test]
+    fn chrome_is_looked_for_in_every_folder_before_edge() {
+        let paths: Vec<String> = browser_candidates()
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let last_chrome = paths.iter().rposition(|p| p.contains(r"Google\Chrome"));
+        let first_edge = paths.iter().position(|p| p.contains(r"Microsoft\Edge"));
+        assert!(last_chrome.is_some() && last_chrome < first_edge);
     }
 
     /// A server on a throwaway project folder, with one open pin (a-1) that
@@ -2698,5 +2892,65 @@ mod tests {
         let undo = server.take("a-1", None).await.unwrap().expect("free");
         assert!(texts(&undo).contains("Git no longer has the snapshots"));
         assert!(!texts(&undo).contains("git diff"));
+    }
+
+    #[test]
+    fn one_session_at_a_time_has_the_window() {
+        let profile = std::env::temp_dir().join(format!("annotate-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&profile);
+        let first = own_window(&profile).expect("nobody has it");
+        let refused = own_window(&profile).unwrap_err();
+        assert!(refused.contains("another Claude Code session"));
+        // The lock goes with its holder, also when that one is killed.
+        drop(first);
+        assert!(own_window(&profile).is_ok());
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[tokio::test]
+    async fn live_reload_is_not_on_without_a_file_watcher() {
+        let server = server_with_pin("unwatched");
+        *server.unwatched.lock().unwrap() = Some("no inotify watches left".into());
+        server.live.store(false, Ordering::Relaxed);
+        let on = |on| server.live_reload(Parameters(LiveArgs { on }));
+        let refused = on(Some(true)).await.unwrap_err();
+        assert!(refused.message.contains("no inotify watches left"));
+        assert!(!server.live.load(Ordering::Relaxed));
+        assert!(texts(&on(None).await.unwrap()).contains("Live reload is off"));
+    }
+
+    #[test]
+    fn the_ping_command_survives_the_shell() {
+        let plain = "C:/Users/x/.claude/plugins/annotate.exe";
+        assert_eq!(shell_word(plain), plain);
+        assert_eq!(shell_word("/home/u/shop$new"), "'/home/u/shop$new'");
+        assert_eq!(shell_word("it's"), r"'it'\''s'");
+        assert_eq!(shell_word(r#"x"; rm -rf ~; ""#), r#"'x"; rm -rf ~; "'"#);
+        let store = std::path::Path::new("/tmp/my site/.annotate");
+        let ping = ping_command(store, 7, Some("front end"));
+        assert!(
+            ping.ends_with(" wait --dir '/tmp/my site/.annotate' --owner 7 --agent 'front end'")
+        );
+        // A line that starts with a double quote is a string to PowerShell.
+        assert!(!ping.contains('"'));
+    }
+
+    #[test]
+    fn the_ping_reports_a_pin_that_a_stopped_session_left_unfinished() {
+        let server = server_with_pin("abandoned");
+        // Process 999999 claimed it, moved it to doing and is gone: no heartbeat.
+        let gone = Claim {
+            agent: "old".into(),
+            process: 999_999,
+            at: 1,
+        };
+        assert!(store::try_claim(&server.store, "a-1", &gone).unwrap());
+        store::update(&server.store, "a-1", |a| a.status = "doing".into()).unwrap();
+        let lines = news(&server.store, Some(server.process), None).expect("news");
+        assert!(lines[0].contains("a-1 was left unfinished"));
+        // A pin this session is working on is no news.
+        store::release(&server.store, "a-1");
+        assert!(store::try_claim(&server.store, "a-1", &server.me(None)).unwrap());
+        assert!(news(&server.store, Some(server.process), None).is_none());
     }
 }
