@@ -187,8 +187,10 @@ async function user(tab) {
     });
   /** In the page's own world, where the page's scripts run and the overlay's don't. */
   const page = async (expression) => (await cdp('Runtime.evaluate', { expression, returnByValue: true })).result?.result?.value;
-  // Input arrives whether or not the window has the focus.
+  // Keys go to the page that has the focus, also when another window of the
+  // system is in front, as on a CI runner.
   await cdp('Emulation.setFocusEmulationEnabled', { enabled: true });
+  await cdp('Page.bringToFront');
   return {
     page,
     /** One key, down and up. With `text` it types that character. */
@@ -285,6 +287,8 @@ async function main() {
   const pickUp = () => server.call('wait_for_annotation', { timeout_secs: 20 });
 
   check(await until(shown), 'the overlay is on the page');
+  // A user has clicked the page before they type in it.
+  await at.click("document.querySelector('h1')");
   await at.key('a', 'KeyA', 65, ALT);
   check(await until(() => at.page("sessionStorage.getItem('annotate-active') === '1'")), 'Alt+A starts annotating');
 
