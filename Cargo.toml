@@ -22,7 +22,7 @@ notify = "9"
 
 [target.'cfg(windows)'.dependencies]
 # Reads the default browser from the registry. chromiumoxide brings it in already.
-windows-registry = "0.6"
+windows-registry = "0.101"
 
 [profile.release]
 strip = true
